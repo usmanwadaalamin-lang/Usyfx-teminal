@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0B1120"/>
+  <rect x="24" y="24" width="464" height="464" rx="96" stroke="#1E293B" stroke-width="4"/>
+  <!-- Left Candlestick (Emerald) -->
+  <rect x="148" y="132" width="10" height="36" rx="5" fill="#10B981"/>
+  <rect x="131" y="168" width="44" height="72" rx="10" fill="#10B981"/>
+  <!-- Lower Candlestick (Gold) -->
+  <rect x="148" y="246" width="10" height="28" rx="5" fill="#F59E0B"/>
+  <rect x="131" y="274" width="44" height="58" rx="10" fill="#F59E0B"/>
+  <!-- U-Arc & Rising Arrow -->
+  <path d="M153 332C153 374 202 394 256 394C310 394 358 364 358 296V168" stroke="#10B981" stroke-width="24" stroke-linecap="round"/>
+  <path d="M142 356C175 404 228 424 278 416C334 407 374 362 374 288V154" stroke="#F59E0B" stroke-width="18" stroke-linecap="round"/>
+  <path d="M346 174L374 126L402 174H346Z" fill="#F59E0B"/>
+</svg>

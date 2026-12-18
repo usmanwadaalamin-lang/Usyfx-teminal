@@ -1,0 +1,177 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Trader account profile and non-PII academic/role attributes",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "language": { "type": "string", "enum": ["en", "ha"] },
+        "role": { "type": "string", "enum": ["student", "admin"] },
+        "isVIP": { "type": "boolean" },
+        "walletBalance": { "type": "number" },
+        "bio": { "type": "string", "maxLength": 280 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "language", "role", "isVIP", "walletBalance", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII subcollection for user email and Nigerian phone number",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "updatedAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Forex academy video course module (Free and VIP)",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "titleHa": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 2, "maxLength": 600 },
+        "descriptionHa": { "type": "string", "minLength": 2, "maxLength": 600 },
+        "category": { "type": "string", "enum": ["basics", "technical", "risk", "vip_strategy"] },
+        "level": { "type": "string", "enum": ["beginner", "intermediate", "pro"] },
+        "youtubeId": { "type": "string", "maxLength": 32 },
+        "duration": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "isVIP": { "type": "boolean" },
+        "order": { "type": "number" },
+        "published": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "titleHa", "description", "descriptionHa", "category", "level", "youtubeId", "duration", "isVIP", "order", "published", "createdAt"]
+    },
+    "SignalIdea": {
+      "title": "SignalIdea",
+      "description": "Educational trade setup and market analysis card",
+      "type": "object",
+      "properties": {
+        "pair": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "direction": { "type": "string", "enum": ["BUY", "SELL"] },
+        "entryPrice": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "timeframe": { "type": "string", "minLength": 2, "maxLength": 12 },
+        "analysis": { "type": "string", "minLength": 5, "maxLength": 800 },
+        "analysisHa": { "type": "string", "minLength": 5, "maxLength": 800 },
+        "isVIP": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "tp_hit", "sl_hit", "closed"] },
+        "published": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pair", "direction", "entryPrice", "stopLoss", "takeProfit", "timeframe", "analysis", "analysisHa", "isVIP", "status", "published", "createdBy", "createdAt"]
+    },
+    "CommunityMessage": {
+      "title": "CommunityMessage",
+      "description": "Bilingual trading community chat message",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "authorAvatar": { "type": "string", "maxLength": 500 },
+        "authorIsVIP": { "type": "boolean" },
+        "channel": { "type": "string", "enum": ["general", "hausa", "setups", "vip"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "published": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "authorIsVIP", "channel", "text", "published", "createdAt"]
+    },
+    "DemoTrade": {
+      "title": "DemoTrade",
+      "description": "Paper trading journal order for practice",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "symbol": { "type": "string", "minLength": 3, "maxLength": 24 },
+        "side": { "type": "string", "enum": ["BUY", "SELL"] },
+        "lotSize": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "pnlUsd": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "closed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "symbol", "side", "lotSize", "entryPrice", "exitPrice", "stopLoss", "takeProfit", "pnlUsd", "status", "createdAt", "updatedAt"]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Admin-verified competition leaderboard standing",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "equityUsd": { "type": "number" },
+        "profitPct": { "type": "number" },
+        "winRate": { "type": "number" },
+        "tradesCount": { "type": "number" },
+        "published": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "equityUsd", "profitPct", "winRate", "tradesCount", "published", "updatedAt"]
+    },
+    "AcademySpot": {
+      "title": "AcademySpot",
+      "description": "Physical Nigerian training center / meetup location for Leaflet map",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "address": { "type": "string", "minLength": 4, "maxLength": 240 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "schedule": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "published": { "type": "boolean" }
+      },
+      "required": ["name", "city", "address", "lat", "lng", "schedule", "published"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Trader profile document with locked privilege fields"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Isolated PII subcollection (email, phone)"
+    },
+    "/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/Course" },
+      "description": "Academy curriculum videos and guides"
+    },
+    "/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/SignalIdea" },
+      "description": "Educational market setups and commentary"
+    },
+    "/community_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/CommunityMessage" },
+      "description": "Real-time Hausa and English trading community chat"
+    },
+    "/demo_trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/DemoTrade" },
+      "description": "User-scoped demo trading orders"
+    },
+    "/leaderboard/{entryId}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Admin-managed official competition rankings"
+    },
+    "/academy_spots/{spotId}": {
+      "schema": { "$ref": "#/entities/AcademySpot" },
+      "description": "Nigerian academy hub locations for OpenStreetMap"
+    }
+  }
+}

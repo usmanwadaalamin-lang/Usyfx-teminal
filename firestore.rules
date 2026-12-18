@@ -1,0 +1,266 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') ||
+        request.auth.token.email == 'usmanwadaalamin@gmail.com'
+      );
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'language', 'role', 'isVIP', 'walletBalance', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'language', 'role', 'isVIP', 'walletBalance', 'bio', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        isOptString(data, 'photoURL', 500) &&
+        isOptString(data, 'bio', 280) &&
+        data.language in ['en', 'ha'] &&
+        data.role in ['student', 'admin'] &&
+        data.isVIP is bool &&
+        data.walletBalance is number && data.walletBalance >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateInfo(data) {
+      return data.keys().hasAll(['email', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'phone', 'updatedAt']) &&
+        data.email is string && data.email.size() <= 160 &&
+        isOptString(data, 'phone', 32) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCourse(data) {
+      return data.keys().hasAll(['title', 'titleHa', 'description', 'descriptionHa', 'category', 'level', 'youtubeId', 'duration', 'isVIP', 'order', 'published', 'createdAt']) &&
+        data.keys().hasOnly(['title', 'titleHa', 'description', 'descriptionHa', 'category', 'level', 'youtubeId', 'duration', 'isVIP', 'order', 'published', 'createdAt']) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.titleHa is string && data.titleHa.size() >= 2 && data.titleHa.size() <= 120 &&
+        data.description is string && data.description.size() >= 2 && data.description.size() <= 600 &&
+        data.descriptionHa is string && data.descriptionHa.size() >= 2 && data.descriptionHa.size() <= 600 &&
+        data.category in ['basics', 'technical', 'risk', 'vip_strategy'] &&
+        data.level in ['beginner', 'intermediate', 'pro'] &&
+        data.youtubeId is string && data.youtubeId.size() <= 32 &&
+        data.duration is string && data.duration.size() >= 1 && data.duration.size() <= 24 &&
+        data.isVIP is bool &&
+        data.order is number &&
+        data.published is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSignal(data) {
+      return data.keys().hasAll(['pair', 'direction', 'entryPrice', 'stopLoss', 'takeProfit', 'timeframe', 'analysis', 'analysisHa', 'isVIP', 'status', 'published', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['pair', 'direction', 'entryPrice', 'stopLoss', 'takeProfit', 'timeframe', 'analysis', 'analysisHa', 'isVIP', 'status', 'published', 'createdBy', 'createdAt']) &&
+        data.pair is string && data.pair.size() >= 3 && data.pair.size() <= 24 &&
+        data.direction in ['BUY', 'SELL'] &&
+        data.entryPrice is number && data.entryPrice > 0 &&
+        data.stopLoss is number && data.stopLoss >= 0 &&
+        data.takeProfit is number && data.takeProfit >= 0 &&
+        data.timeframe is string && data.timeframe.size() >= 2 && data.timeframe.size() <= 12 &&
+        data.analysis is string && data.analysis.size() >= 5 && data.analysis.size() <= 800 &&
+        data.analysisHa is string && data.analysisHa.size() >= 5 && data.analysisHa.size() <= 800 &&
+        data.isVIP is bool &&
+        data.status in ['active', 'tp_hit', 'sl_hit', 'closed'] &&
+        data.published is bool &&
+        data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCommunityMessage(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'authorIsVIP', 'channel', 'text', 'published', 'createdAt']) &&
+        data.keys().hasOnly(['authorUid', 'authorName', 'authorAvatar', 'authorIsVIP', 'channel', 'text', 'imageUrl', 'published', 'createdAt']) &&
+        data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 && data.authorUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+        isOptString(data, 'authorAvatar', 500) &&
+        data.authorIsVIP is bool &&
+        data.channel in ['general', 'hausa', 'setups', 'vip'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 1000 &&
+        isOptString(data, 'imageUrl', 500) &&
+        data.published is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidDemoTrade(data) {
+      return data.keys().hasAll(['userId', 'symbol', 'side', 'lotSize', 'entryPrice', 'exitPrice', 'stopLoss', 'takeProfit', 'pnlUsd', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'symbol', 'side', 'lotSize', 'entryPrice', 'exitPrice', 'stopLoss', 'takeProfit', 'pnlUsd', 'status', 'createdAt', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.symbol is string && data.symbol.size() >= 3 && data.symbol.size() <= 24 &&
+        data.side in ['BUY', 'SELL'] &&
+        data.lotSize is number && data.lotSize > 0 && data.lotSize <= 10 &&
+        data.entryPrice is number && data.entryPrice > 0 &&
+        data.exitPrice is number && data.exitPrice >= 0 &&
+        data.stopLoss is number && data.stopLoss >= 0 &&
+        data.takeProfit is number && data.takeProfit >= 0 &&
+        data.pnlUsd is number &&
+        data.status in ['open', 'closed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll(['userId', 'displayName', 'equityUsd', 'profitPct', 'winRate', 'tradesCount', 'published', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'displayName', 'photoURL', 'equityUsd', 'profitPct', 'winRate', 'tradesCount', 'published', 'updatedAt']) &&
+        data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        isOptString(data, 'photoURL', 500) &&
+        data.equityUsd is number &&
+        data.profitPct is number &&
+        data.winRate is number &&
+        data.tradesCount is number && data.tradesCount >= 0 &&
+        data.published is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAcademySpot(data) {
+      return data.keys().hasAll(['name', 'city', 'address', 'lat', 'lng', 'schedule', 'published']) &&
+        data.keys().hasOnly(['name', 'city', 'address', 'lat', 'lng', 'schedule', 'published']) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 120 &&
+        data.city is string && data.city.size() >= 2 && data.city.size() <= 80 &&
+        data.address is string && data.address.size() >= 4 && data.address.size() <= 240 &&
+        data.lat is number &&
+        data.lng is number &&
+        data.schedule is string && data.schedule.size() >= 2 && data.schedule.size() <= 120 &&
+        data.published is bool;
+    }
+
+    // 4. Collection Rules
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(userId) &&
+          incoming().uid == request.auth.uid &&
+          incoming().role == 'student' &&
+          incoming().isVIP == false &&
+          incoming().walletBalance == 0 &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time
+        )
+      );
+      allow update: if isSignedIn() && isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(userId) &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().isVIP == existing().isVIP &&
+          incoming().walletBalance == existing().walletBalance &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'language', 'bio', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin();
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if isOwner(userId) || isAdmin();
+        allow create, update: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin()) &&
+          isValidUserPrivateInfo(incoming()) && incoming().updatedAt == request.time;
+        allow delete: if isAdmin();
+      }
+    }
+
+    match /courses/{courseId} {
+      allow get: if isValidId(courseId) && isSignedIn() && (existing().published == true || isAdmin());
+      allow list: if isSignedIn() && (existing().published == true || isAdmin());
+      allow create, update: if isValidId(courseId) && isAdmin() && isValidCourse(incoming());
+      allow delete: if isValidId(courseId) && isAdmin();
+    }
+
+    match /signals/{signalId} {
+      allow get: if isValidId(signalId) && isSignedIn() && (existing().published == true || isAdmin());
+      allow list: if isSignedIn() && (existing().published == true || isAdmin());
+      allow create, update: if isValidId(signalId) && isAdmin() && isValidSignal(incoming());
+      allow delete: if isValidId(signalId) && isAdmin();
+    }
+
+    match /community_messages/{messageId} {
+      allow get: if isValidId(messageId) && isSignedIn() && (existing().published == true || isAdmin());
+      allow list: if isSignedIn() && (existing().published == true || isAdmin());
+      allow create: if isSignedIn() && isValidId(messageId) && isValidCommunityMessage(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().published == true &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(messageId) && isAdmin() && isValidCommunityMessage(incoming());
+      allow delete: if isValidId(messageId) && isSignedIn() && (existing().authorUid == request.auth.uid || isAdmin());
+    }
+
+    match /demo_trades/{tradeId} {
+      allow get: if isValidId(tradeId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isSignedIn() && isValidId(tradeId) && isValidDemoTrade(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'open' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(tradeId) && isValidDemoTrade(incoming()) && (
+        isAdmin() || (
+          existing().userId == request.auth.uid &&
+          existing().status == 'open' &&
+          incoming().status == 'closed' &&
+          incoming().userId == existing().userId &&
+          incoming().symbol == existing().symbol &&
+          incoming().side == existing().side &&
+          incoming().lotSize == existing().lotSize &&
+          incoming().entryPrice == existing().entryPrice &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['exitPrice', 'pnlUsd', 'status', 'updatedAt'])
+        )
+      );
+      allow delete: if isValidId(tradeId) && isAdmin();
+    }
+
+    match /leaderboard/{entryId} {
+      allow get: if isValidId(entryId) && isSignedIn() && (existing().published == true || isAdmin());
+      allow list: if isSignedIn() && (existing().published == true || isAdmin());
+      allow create, update: if isValidId(entryId) && isAdmin() && isValidLeaderboardEntry(incoming());
+      allow delete: if isValidId(entryId) && isAdmin();
+    }
+
+    match /academy_spots/{spotId} {
+      allow get: if isValidId(spotId) && isSignedIn() && (existing().published == true || isAdmin());
+      allow list: if isSignedIn() && (existing().published == true || isAdmin());
+      allow create, update: if isValidId(spotId) && isAdmin() && isValidAcademySpot(incoming());
+      allow delete: if isValidId(spotId) && isAdmin();
+    }
+  }
+}

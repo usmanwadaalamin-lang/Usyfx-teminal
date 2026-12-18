@@ -1,0 +1,6 @@
+{
+  "name": "Usy FX Academy",
+  "description": "Nigerian mobile-first Forex education, live demo trading competition, AI mentorship, community chat, and VTU platform.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

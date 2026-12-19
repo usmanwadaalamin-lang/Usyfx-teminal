@@ -1,6 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import type { WriteBatch } from 'firebase-admin/firestore';
+import {
+  getAdminDb,
+  getFirebaseAdminInfo,
+  hasExplicitServiceAccount,
+} from './firebaseAdmin.ts';
 
 export interface WalletTransaction {
   id: string;
@@ -117,6 +123,15 @@ interface StoreShape {
   pendingIntents: Record<string, PendingPaystackIntent>;
 }
 
+export type StorageMode = 'firestore' | 'local_fallback';
+
+const COL_LEDGERS = 'server_ledgers';
+const COL_PROPFIRM_ACCOUNTS = 'propfirm_accounts';
+const COL_PROCESSED_REFS = 'server_processed_refs';
+const COL_PENDING_INTENTS = 'server_pending_intents';
+const MAX_BATCH_OPS = 400;
+const MAX_CLOSED_TRADES_KEPT = 120;
+
 const DATA_DIR = path.resolve(process.cwd(), '.usy_data');
 const DATA_FILE = path.join(DATA_DIR, 'ledger.json');
 
@@ -136,9 +151,27 @@ const DEFAULT_STORE: StoreShape = {
 };
 
 let storeCache: StoreShape | null = null;
+let storageMode: StorageMode = 'local_fallback';
+let storageError: string | null = null;
+let initialized = false;
+let flushPromise: Promise<void> = Promise.resolve();
+let backgroundFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
-function ensureStore(): StoreShape {
-  if (storeCache) return storeCache;
+const dirtyUsers = new Set<string>();
+const dirtyAccounts = new Set<string>();
+const dirtyProcessedRefs = new Set<string>();
+const dirtyPendingIntents = new Set<string>();
+const deletedPendingIntents = new Set<string>();
+
+function safeRefDocId(reference: string): string {
+  return crypto.createHash('sha256').update(reference).digest('hex');
+}
+
+function stripUndefined<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function loadLocalFallbackStore(): StoreShape {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -146,23 +179,20 @@ function ensureStore(): StoreShape {
     if (fs.existsSync(DATA_FILE)) {
       const raw = fs.readFileSync(DATA_FILE, 'utf-8');
       const parsed = JSON.parse(raw) as StoreShape;
-      storeCache = {
+      return {
         users: parsed.users || {},
         issuedAccounts: parsed.issuedAccounts || {},
         processedReferences: parsed.processedReferences || {},
         pendingIntents: parsed.pendingIntents || {},
       };
-      return storeCache;
     }
   } catch (err) {
-    console.error('Failed to read ledger store, initializing fresh state:', err);
+    console.error('Failed to read local fallback ledger store:', err);
   }
-  storeCache = structuredClone(DEFAULT_STORE);
-  persistStore();
-  return storeCache;
+  return structuredClone(DEFAULT_STORE);
 }
 
-function persistStore() {
+function persistLocalFallbackStore() {
   if (!storeCache) return;
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -172,8 +202,343 @@ function persistStore() {
     fs.writeFileSync(tmpFile, JSON.stringify(storeCache, null, 2), 'utf-8');
     fs.renameSync(tmpFile, DATA_FILE);
   } catch (err) {
-    console.error('Failed to persist ledger store:', err);
+    console.error('Failed to persist local fallback ledger store:', err);
   }
+}
+
+function ensureStore(): StoreShape {
+  if (storeCache) return storeCache;
+  storeCache = loadLocalFallbackStore();
+  if (storageMode === 'local_fallback') {
+    persistLocalFallbackStore();
+  }
+  return storeCache;
+}
+
+function sanitizeUserLedgerForWrite(user: UserLedger): UserLedger {
+  const activeTrades = user.demoTrades.filter(
+    (t) => t.status === 'open' || t.status === 'pending',
+  );
+  const archivedTrades = user.demoTrades
+    .filter((t) => t.status === 'closed' || t.status === 'cancelled')
+    .slice(0, MAX_CLOSED_TRADES_KEPT);
+  const boundedUser: UserLedger = {
+    ...user,
+    demoTrades: [...activeTrades, ...archivedTrades],
+    equityCurve: (user.equityCurve || []).slice(-40),
+    transactions: (user.transactions || []).slice(0, 80),
+    vtuOrders: (user.vtuOrders || []).slice(0, 50),
+  };
+  return stripUndefined(boundedUser);
+}
+
+function hasDirtyWrites(): boolean {
+  return (
+    dirtyUsers.size > 0 ||
+    dirtyAccounts.size > 0 ||
+    dirtyProcessedRefs.size > 0 ||
+    dirtyPendingIntents.size > 0 ||
+    deletedPendingIntents.size > 0
+  );
+}
+
+function clearDirtySets(): void {
+  dirtyUsers.clear();
+  dirtyAccounts.clear();
+  dirtyProcessedRefs.clear();
+  dirtyPendingIntents.clear();
+  deletedPendingIntents.clear();
+}
+
+function scheduleBackgroundFlush(): void {
+  if (storageMode !== 'firestore') return;
+  if (backgroundFlushTimer) return;
+  backgroundFlushTimer = setTimeout(() => {
+    backgroundFlushTimer = null;
+    void flushLedgerWrites().catch((err) => {
+      console.error('Background Firestore ledger flush failed:', err);
+    });
+  }, 150);
+}
+
+function markDirty(opts: {
+  userUid?: string;
+  accountLoginId?: string;
+  processedRef?: string;
+  pendingIntentRef?: string;
+  deletePendingIntentRef?: string;
+}): void {
+  if (opts.userUid) dirtyUsers.add(opts.userUid);
+  if (opts.accountLoginId) dirtyAccounts.add(opts.accountLoginId);
+  if (opts.processedRef) dirtyProcessedRefs.add(opts.processedRef);
+  if (opts.pendingIntentRef) {
+    deletedPendingIntents.delete(opts.pendingIntentRef);
+    dirtyPendingIntents.add(opts.pendingIntentRef);
+  }
+  if (opts.deletePendingIntentRef) {
+    dirtyPendingIntents.delete(opts.deletePendingIntentRef);
+    deletedPendingIntents.add(opts.deletePendingIntentRef);
+  }
+
+  if (storageMode === 'local_fallback') {
+    persistLocalFallbackStore();
+    clearDirtySets();
+  } else {
+    scheduleBackgroundFlush();
+  }
+}
+
+export async function flushLedgerWrites(): Promise<void> {
+  if (backgroundFlushTimer) {
+    clearTimeout(backgroundFlushTimer);
+    backgroundFlushTimer = null;
+  }
+
+  if (storageMode !== 'firestore') {
+    if (hasDirtyWrites()) {
+      persistLocalFallbackStore();
+      clearDirtySets();
+    }
+    return;
+  }
+
+  const runFlush = async (): Promise<void> => {
+    if (!hasDirtyWrites()) return;
+    const db = getAdminDb();
+    if (!db) {
+      throw new Error('Firebase Firestore Admin DB is not initialized.');
+    }
+    const store = ensureStore();
+
+    const usersToWrite = Array.from(dirtyUsers);
+    const accountsToWrite = Array.from(dirtyAccounts);
+    const refsToWrite = Array.from(dirtyProcessedRefs);
+    const intentsToWrite = Array.from(dirtyPendingIntents);
+    const intentsToDelete = Array.from(deletedPendingIntents);
+
+    clearDirtySets();
+
+    const ops: Array<(batch: WriteBatch) => void> = [];
+
+    for (const loginId of accountsToWrite) {
+      const acct = store.issuedAccounts[loginId];
+      if (!acct) continue;
+      const ref = db.collection(COL_PROPFIRM_ACCOUNTS).doc(loginId);
+      const data = stripUndefined(acct);
+      ops.push((batch) => batch.set(ref, data));
+    }
+
+    for (const uid of usersToWrite) {
+      const user = store.users[uid];
+      if (!user) continue;
+      const ref = db.collection(COL_LEDGERS).doc(uid);
+      const data = sanitizeUserLedgerForWrite(user);
+      ops.push((batch) => batch.set(ref, data));
+    }
+
+    for (const rawRef of refsToWrite) {
+      if (!store.processedReferences[rawRef]) continue;
+      const ref = db.collection(COL_PROCESSED_REFS).doc(safeRefDocId(rawRef));
+      ops.push((batch) =>
+        batch.set(ref, {
+          reference: rawRef,
+          processedAt: new Date().toISOString(),
+        }),
+      );
+    }
+
+    for (const rawRef of intentsToWrite) {
+      const intent = store.pendingIntents[rawRef];
+      if (!intent) continue;
+      const ref = db.collection(COL_PENDING_INTENTS).doc(safeRefDocId(rawRef));
+      ops.push((batch) => batch.set(ref, stripUndefined(intent)));
+    }
+
+    for (const rawRef of intentsToDelete) {
+      const ref = db.collection(COL_PENDING_INTENTS).doc(safeRefDocId(rawRef));
+      ops.push((batch) => batch.delete(ref));
+    }
+
+    try {
+      for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
+        const chunk = ops.slice(i, i + MAX_BATCH_OPS);
+        const batch = db.batch();
+        for (const apply of chunk) apply(batch);
+        await batch.commit();
+      }
+    } catch (err) {
+      // Re-queue failed IDs so the next flush retries safely
+      for (const uid of usersToWrite) dirtyUsers.add(uid);
+      for (const loginId of accountsToWrite) dirtyAccounts.add(loginId);
+      for (const rawRef of refsToWrite) dirtyProcessedRefs.add(rawRef);
+      for (const rawRef of intentsToWrite) dirtyPendingIntents.add(rawRef);
+      for (const rawRef of intentsToDelete) deletedPendingIntents.add(rawRef);
+      throw err;
+    }
+  };
+
+  const next = flushPromise.then(runFlush, runFlush);
+  flushPromise = next.catch(() => {
+    // Keep flushChain healthy for subsequent callers
+  });
+  return next;
+}
+
+export async function initLedgerStore(): Promise<StorageMode> {
+  if (initialized) return storageMode;
+
+  const useFirestore =
+    hasExplicitServiceAccount() || process.env.USE_ADC_FIRESTORE === 'true';
+
+  if (!useFirestore) {
+    const info = getFirebaseAdminInfo();
+    storageMode = 'local_fallback';
+    storageError = info.initError || null;
+    storeCache = loadLocalFallbackStore();
+    initialized = true;
+    console.warn(
+      `[LedgerStore] Using local JSON fallback (.usy_data/ledger.json) because no valid Firebase service account env vars are set (mode=${info.mode}).${info.initError ? ` Reason: ${info.initError}` : ''} Set FIREBASE_SERVICE_ACCOUNT or FIREBASE_PROJECT_ID + FIREBASE_CLIENT_EMAIL + FIREBASE_PRIVATE_KEY to persist in Firestore (${info.databaseId}).`,
+    );
+    return storageMode;
+  }
+
+  try {
+    const db = getAdminDb();
+    if (!db) {
+      throw new Error(
+        'Firebase Admin Firestore could not be initialized from the provided environment variables.',
+      );
+    }
+
+    const [accountsSnap, ledgersSnap, refsSnap, intentsSnap] = await Promise.all([
+      db.collection(COL_PROPFIRM_ACCOUNTS).get(),
+      db.collection(COL_LEDGERS).get(),
+      db.collection(COL_PROCESSED_REFS).get(),
+      db.collection(COL_PENDING_INTENTS).get(),
+    ]);
+
+    const hydrated: StoreShape = structuredClone(DEFAULT_STORE);
+
+    for (const doc of accountsSnap.docs) {
+      const data = doc.data() as IssuedPropAccount;
+      if (data && typeof data.loginId === 'string') {
+        hydrated.issuedAccounts[data.loginId.toUpperCase()] = data;
+      }
+    }
+
+    for (const doc of ledgersSnap.docs) {
+      const data = doc.data() as UserLedger;
+      if (data && typeof data.uid === 'string') {
+        if (!Array.isArray(data.demoTrades)) data.demoTrades = [];
+        if (!Array.isArray(data.transactions)) data.transactions = [];
+        if (!Array.isArray(data.vtuOrders)) data.vtuOrders = [];
+        ensurePropFirmDefaults(data);
+        hydrated.users[data.uid] = data;
+      }
+    }
+
+    for (const doc of refsSnap.docs) {
+      const data = doc.data() as { reference?: string };
+      if (typeof data?.reference === 'string' && data.reference) {
+        hydrated.processedReferences[data.reference] = true;
+      }
+    }
+
+    for (const doc of intentsSnap.docs) {
+      const data = doc.data() as PendingPaystackIntent;
+      if (typeof data?.reference === 'string' && data.reference) {
+        hydrated.pendingIntents[data.reference] = data;
+      }
+    }
+
+    storeCache = hydrated;
+    storageMode = 'firestore';
+    storageError = null;
+    initialized = true;
+
+    const info = getFirebaseAdminInfo();
+    console.log(
+      `[LedgerStore] Connected to Firebase Firestore (project=${info.projectId}, db=${info.databaseId}, mode=${info.mode}): loaded ${accountsSnap.size} UFX accounts and ${ledgersSnap.size} ledgers.`,
+    );
+    return storageMode;
+  } catch (err) {
+    const safeMsg =
+      err instanceof Error ? err.message : 'Unable to connect to Firebase Firestore.';
+    storageError = safeMsg;
+    storageMode = 'local_fallback';
+    storeCache = loadLocalFallbackStore();
+    initialized = true;
+    console.error(
+      `[LedgerStore] Firestore connection failed (${safeMsg}). Falling back to local JSON store so the server stays online.`,
+    );
+    return storageMode;
+  }
+}
+
+export function getStorageStatus() {
+  const info = getFirebaseAdminInfo();
+  const store = storeCache;
+  return {
+    mode: storageMode,
+    adminInitMode: info.mode,
+    projectId: info.projectId,
+    databaseId: info.databaseId,
+    error: storageError || info.initError || null,
+    issuedAccountsCount: store ? Object.keys(store.issuedAccounts).length : 0,
+    ledgersCount: store ? Object.keys(store.users).length : 0,
+  };
+}
+
+export async function refreshIssuedAccountFromFirestore(
+  loginIdRaw: string,
+): Promise<IssuedPropAccount | null> {
+  const key = loginIdRaw.trim().toUpperCase();
+  const store = ensureStore();
+  if (storageMode !== 'firestore') {
+    return store.issuedAccounts[key] || null;
+  }
+  const db = getAdminDb();
+  if (!db) return store.issuedAccounts[key] || null;
+  const snap = await db.collection(COL_PROPFIRM_ACCOUNTS).doc(key).get();
+  if (!snap.exists) return store.issuedAccounts[key] || null;
+  const data = snap.data() as IssuedPropAccount;
+  store.issuedAccounts[key] = data;
+
+  const ledgerSnap = await db.collection(COL_LEDGERS).doc(data.accountId).get();
+  if (ledgerSnap.exists) {
+    const lData = ledgerSnap.data() as UserLedger;
+    if (!Array.isArray(lData.demoTrades)) lData.demoTrades = [];
+    if (!Array.isArray(lData.transactions)) lData.transactions = [];
+    if (!Array.isArray(lData.vtuOrders)) lData.vtuOrders = [];
+    ensurePropFirmDefaults(lData);
+    store.users[data.accountId] = lData;
+  }
+  return data;
+}
+
+export async function findIssuedAccountByPaymentRefFromFirestore(
+  paymentRef: string,
+): Promise<IssuedPropAccount | null> {
+  const cleanRef = paymentRef.trim().slice(0, 100);
+  if (!cleanRef) return null;
+  const store = ensureStore();
+  const localMatch = Object.values(store.issuedAccounts).find(
+    (a) => a.paymentReference === cleanRef,
+  );
+  if (localMatch) return localMatch;
+  if (storageMode !== 'firestore') return null;
+
+  const db = getAdminDb();
+  if (!db) return null;
+  const snap = await db
+    .collection(COL_PROPFIRM_ACCOUNTS)
+    .where('paymentReference', '==', cleanRef)
+    .limit(1)
+    .get();
+  if (snap.empty) return null;
+  const data = snap.docs[0].data() as IssuedPropAccount;
+  store.issuedAccounts[data.loginId.toUpperCase()] = data;
+  return data;
 }
 
 function todayUtcKey(): string {
@@ -181,12 +546,18 @@ function todayUtcKey(): string {
 }
 
 function ensurePropFirmDefaults(user: UserLedger): void {
-  const size = user.challengeAccountSize && user.challengeAccountSize >= 5000 ? user.challengeAccountSize : 10000;
+  const size =
+    user.challengeAccountSize && user.challengeAccountSize >= 1000
+      ? user.challengeAccountSize
+      : 10000;
   if (!user.challengeAccountSize) user.challengeAccountSize = size;
   if (!user.challengePhase) user.challengePhase = 'PHASE_1';
   if (user.breachReason === undefined) user.breachReason = null;
   if (!user.dailyStartDate) user.dailyStartDate = todayUtcKey();
-  if (typeof user.dailyStartEquityUsd !== 'number' || !Number.isFinite(user.dailyStartEquityUsd)) {
+  if (
+    typeof user.dailyStartEquityUsd !== 'number' ||
+    !Number.isFinite(user.dailyStartEquityUsd)
+  ) {
     user.dailyStartEquityUsd = user.demoBalanceUsd;
   }
   if (!Array.isArray(user.tradingDays)) user.tradingDays = [];
@@ -196,7 +567,11 @@ function ensurePropFirmDefaults(user: UserLedger): void {
   }
 }
 
-export function getOrCreateUserLedger(uid: string, displayName?: string, email?: string): UserLedger {
+export function getOrCreateUserLedger(
+  uid: string,
+  displayName?: string,
+  email?: string,
+): UserLedger {
   const store = ensureStore();
   if (!store.users[uid]) {
     const today = todayUtcKey();
@@ -206,7 +581,8 @@ export function getOrCreateUserLedger(uid: string, displayName?: string, email?:
       email: email || '',
       walletBalanceNgn: 0,
       isVIP: email === 'usmanwadaalamin@gmail.com',
-      vipActivatedAt: email === 'usmanwadaalamin@gmail.com' ? new Date().toISOString() : null,
+      vipActivatedAt:
+        email === 'usmanwadaalamin@gmail.com' ? new Date().toISOString() : null,
       leverage: 100,
       challengeAccountSize: 10000,
       challengePhase: 'PHASE_1',
@@ -221,7 +597,7 @@ export function getOrCreateUserLedger(uid: string, displayName?: string, email?:
       transactions: [],
       vtuOrders: [],
     };
-    persistStore();
+    markDirty({ userUid: uid });
   } else {
     let changed = false;
     ensurePropFirmDefaults(store.users[uid]);
@@ -233,7 +609,7 @@ export function getOrCreateUserLedger(uid: string, displayName?: string, email?:
       store.users[uid].email = email;
       changed = true;
     }
-    if (changed) persistStore();
+    if (changed) markDirty({ userUid: uid });
   }
   return store.users[uid];
 }
@@ -241,10 +617,12 @@ export function getOrCreateUserLedger(uid: string, displayName?: string, email?:
 export function savePendingPaystackIntent(intent: PendingPaystackIntent) {
   const store = ensureStore();
   store.pendingIntents[intent.reference] = intent;
-  persistStore();
+  markDirty({ pendingIntentRef: intent.reference });
 }
 
-export function getPendingPaystackIntent(reference: string): PendingPaystackIntent | undefined {
+export function getPendingPaystackIntent(
+  reference: string,
+): PendingPaystackIntent | undefined {
   const store = ensureStore();
   return store.pendingIntents[reference];
 }
@@ -279,7 +657,11 @@ export function completePaystackTopup(
   });
   store.processedReferences[reference] = true;
   delete store.pendingIntents[reference];
-  persistStore();
+  markDirty({
+    userUid: uid,
+    processedRef: reference,
+    deletePendingIntentRef: reference,
+  });
   return user;
 }
 
@@ -309,7 +691,11 @@ export function completePaystackVipUpgrade(
   });
   store.processedReferences[reference] = true;
   delete store.pendingIntents[reference];
-  persistStore();
+  markDirty({
+    userUid: uid,
+    processedRef: reference,
+    deletePendingIntentRef: reference,
+  });
   return user;
 }
 
@@ -334,14 +720,11 @@ export function debitWalletForVtu(
     description,
     createdAt: new Date().toISOString(),
   });
-  persistStore();
+  markDirty({ userUid: uid });
   return { ok: true, balance: user.walletBalanceNgn };
 }
 
-export function recordVtuResultAndRefundIfFailed(
-  uid: string,
-  order: VtuOrder,
-) {
+export function recordVtuResultAndRefundIfFailed(uid: string, order: VtuOrder) {
   const user = getOrCreateUserLedger(uid);
   if (order.status === 'failed_refunded') {
     user.walletBalanceNgn = Number((user.walletBalanceNgn + order.amountNgn).toFixed(2));
@@ -359,7 +742,7 @@ export function recordVtuResultAndRefundIfFailed(
   user.vtuOrders.unshift(order);
   if (user.vtuOrders.length > 50) user.vtuOrders = user.vtuOrders.slice(0, 50);
   if (user.transactions.length > 80) user.transactions = user.transactions.slice(0, 80);
-  persistStore();
+  markDirty({ userUid: uid });
   return user;
 }
 
@@ -382,7 +765,7 @@ export function computeRequiredMarginUsd(
 export function setAccountLeverage(uid: string, leverage: number): UserLedger {
   const user = getOrCreateUserLedger(uid);
   user.leverage = [50, 100, 200, 500].includes(leverage) ? leverage : 100;
-  persistStore();
+  markDirty({ userUid: uid });
   return user;
 }
 
@@ -420,7 +803,7 @@ export function addDemoTrade(
       user.tradingDays!.push(today);
     }
   }
-  persistStore();
+  markDirty({ userUid: uid });
   return newTrade;
 }
 
@@ -437,7 +820,7 @@ export function modifyDemoTradeLevels(
   if (!trade) return null;
   trade.stopLoss = stopLoss && stopLoss > 0 ? stopLoss : null;
   trade.takeProfit = takeProfit && takeProfit > 0 ? takeProfit : null;
-  persistStore();
+  markDirty({ userUid: uid });
   return trade;
 }
 
@@ -447,7 +830,7 @@ export function cancelPendingTrade(uid: string, tradeId: string): boolean {
   if (!trade) return false;
   trade.status = 'cancelled';
   trade.closedAt = new Date().toISOString();
-  persistStore();
+  markDirty({ userUid: uid });
   return true;
 }
 
@@ -470,7 +853,7 @@ export function closeDemoTrade(
   ensurePropFirmDefaults(user);
   user.equityCurve!.push({ time: new Date().toISOString(), equity: user.demoBalanceUsd });
   if (user.equityCurve!.length > 40) user.equityCurve = user.equityCurve!.slice(-40);
-  persistStore();
+  markDirty({ userUid: uid });
   return trade;
 }
 
@@ -482,13 +865,23 @@ export function getPropFirmStatus(user: UserLedger, currentEquityUsd: number) {
   const accountSize = user.challengeAccountSize || 10000;
   const phase = user.challengePhase || 'PHASE_1';
   const profitTargetPct =
-    phase === 'PHASE_1' ? rules.profitTargetPct : phase === 'PHASE_2' ? rules.phase2TargetPct : 0;
+    phase === 'PHASE_1'
+      ? rules.profitTargetPct
+      : phase === 'PHASE_2'
+        ? rules.phase2TargetPct
+        : 0;
   const profitTargetUsd = Number(((accountSize * profitTargetPct) / 100).toFixed(2));
   const dailyStartEquityUsd = user.dailyStartEquityUsd ?? accountSize;
   const dailyLossLimitUsd = Number(((accountSize * rules.maxDailyLossPct) / 100).toFixed(2));
-  const dailyLossUsedUsd = Number(Math.max(0, dailyStartEquityUsd - currentEquityUsd).toFixed(2));
-  const maxDrawdownLimitUsd = Number(((accountSize * rules.maxDrawdownPct) / 100).toFixed(2));
-  const overallDrawdownUsedUsd = Number(Math.max(0, accountSize - currentEquityUsd).toFixed(2));
+  const dailyLossUsedUsd = Number(
+    Math.max(0, dailyStartEquityUsd - currentEquityUsd).toFixed(2),
+  );
+  const maxDrawdownLimitUsd = Number(
+    ((accountSize * rules.maxDrawdownPct) / 100).toFixed(2),
+  );
+  const overallDrawdownUsedUsd = Number(
+    Math.max(0, accountSize - currentEquityUsd).toFixed(2),
+  );
   const tradingDaysCount = Array.isArray(user.tradingDays) ? user.tradingDays.length : 0;
   const minTradingDays = rules.minTradingDays;
   return {
@@ -537,16 +930,16 @@ function liquidateAllOpenPositions(
 
 export function evaluateMarketTriggers(
   quoteMap: Record<string, { bid: number; ask: number; price: number }>,
-): void {
+): boolean {
   const store = ensureStore();
-  let mutated = false;
+  let anyMutated = false;
   const today = todayUtcKey();
 
   for (const user of Object.values(store.users)) {
+    let userMutated = false;
     ensurePropFirmDefaults(user);
     const leverage = user.leverage || 100;
 
-    // Skip execution checks for already breached accounts
     if (user.challengePhase === 'BREACHED') continue;
 
     // 1. Trigger pending Limit/Stop orders
@@ -574,15 +967,23 @@ export function evaluateMarketTriggers(
       if (triggered) {
         const usedMargin = user.demoTrades
           .filter((t) => t.status === 'open')
-          .reduce((s, t) => s + computeRequiredMarginUsd(t.symbol, t.lotSize, t.entryPrice, leverage), 0);
-        const reqMargin = computeRequiredMarginUsd(tr.symbol, tr.lotSize, fillPrice, leverage);
+          .reduce(
+            (s, t) => s + computeRequiredMarginUsd(t.symbol, t.lotSize, t.entryPrice, leverage),
+            0,
+          );
+        const reqMargin = computeRequiredMarginUsd(
+          tr.symbol,
+          tr.lotSize,
+          fillPrice,
+          leverage,
+        );
         if (user.demoBalanceUsd - usedMargin >= reqMargin) {
           tr.status = 'open';
           tr.entryPrice = fillPrice;
           if (!user.tradingDays!.includes(today)) {
             user.tradingDays!.push(today);
           }
-          mutated = true;
+          userMutated = true;
         }
       }
     }
@@ -616,16 +1017,27 @@ export function evaluateMarketTriggers(
       }
 
       if (reason) {
-        const pnl = computeTradePnlUsd(tr.symbol, tr.side, tr.lotSize, tr.entryPrice, exitPx);
+        const pnl = computeTradePnlUsd(
+          tr.symbol,
+          tr.side,
+          tr.lotSize,
+          tr.entryPrice,
+          exitPx,
+        );
         tr.exitPrice = exitPx;
         tr.pnlUsd = Number(pnl.toFixed(2));
         tr.status = 'closed';
         tr.closeReason = reason;
         tr.closedAt = new Date().toISOString();
-        user.demoBalanceUsd = Number(Math.max(0, user.demoBalanceUsd + tr.pnlUsd).toFixed(2));
-        user.equityCurve!.push({ time: new Date().toISOString(), equity: user.demoBalanceUsd });
+        user.demoBalanceUsd = Number(
+          Math.max(0, user.demoBalanceUsd + tr.pnlUsd).toFixed(2),
+        );
+        user.equityCurve!.push({
+          time: new Date().toISOString(),
+          equity: user.demoBalanceUsd,
+        });
         if (user.equityCurve!.length > 40) user.equityCurve = user.equityCurve!.slice(-40);
-        mutated = true;
+        userMutated = true;
       }
     }
 
@@ -643,7 +1055,7 @@ export function evaluateMarketTriggers(
     if (user.dailyStartDate !== today) {
       user.dailyStartDate = today;
       user.dailyStartEquityUsd = equity;
-      mutated = true;
+      userMutated = true;
     }
 
     const rules = user.propRules || DEFAULT_RULES;
@@ -656,56 +1068,62 @@ export function evaluateMarketTriggers(
       liquidateAllOpenPositions(user, quoteMap, 'STOP_OUT');
       user.challengePhase = 'BREACHED';
       user.breachReason = 'MAX_DAILY_LOSS';
-      user.equityCurve!.push({ time: new Date().toISOString(), equity: user.demoBalanceUsd });
-      mutated = true;
-      continue;
-    }
-    if (overallDrawdownUsed >= maxDrawdownLimit) {
+      user.equityCurve!.push({
+        time: new Date().toISOString(),
+        equity: user.demoBalanceUsd,
+      });
+      userMutated = true;
+    } else if (overallDrawdownUsed >= maxDrawdownLimit) {
       liquidateAllOpenPositions(user, quoteMap, 'STOP_OUT');
       user.challengePhase = 'BREACHED';
       user.breachReason = 'MAX_DRAWDOWN';
-      user.equityCurve!.push({ time: new Date().toISOString(), equity: user.demoBalanceUsd });
-      mutated = true;
-      continue;
-    }
+      user.equityCurve!.push({
+        time: new Date().toISOString(),
+        equity: user.demoBalanceUsd,
+      });
+      userMutated = true;
+    } else {
+      const profitPct = ((equity - accountSize) / accountSize) * 100;
+      const daysCount = user.tradingDays?.length || 0;
 
-    const profitPct = ((equity - accountSize) / accountSize) * 100;
-    const daysCount = user.tradingDays?.length || 0;
-
-    if (
-      user.challengePhase === 'PHASE_1' &&
-      profitPct >= rules.profitTargetPct &&
-      daysCount >= rules.minTradingDays
-    ) {
-      if (rules.phase2TargetPct <= 0) {
+      if (
+        user.challengePhase === 'PHASE_1' &&
+        profitPct >= rules.profitTargetPct &&
+        daysCount >= rules.minTradingDays
+      ) {
+        if (rules.phase2TargetPct <= 0) {
+          user.challengePhase = 'FUNDED';
+          user.fundedAt = new Date().toISOString();
+          user.equityCurve!.push({ time: new Date().toISOString(), equity });
+        } else {
+          liquidateAllOpenPositions(user, quoteMap, 'STOP_OUT');
+          user.challengePhase = 'PHASE_2';
+          user.demoBalanceUsd = accountSize;
+          user.dailyStartEquityUsd = accountSize;
+          user.dailyStartDate = today;
+          user.tradingDays = [];
+          user.equityCurve = [{ time: new Date().toISOString(), equity: accountSize }];
+        }
+        userMutated = true;
+      } else if (
+        user.challengePhase === 'PHASE_2' &&
+        profitPct >= rules.phase2TargetPct &&
+        daysCount >= rules.minTradingDays
+      ) {
         user.challengePhase = 'FUNDED';
         user.fundedAt = new Date().toISOString();
         user.equityCurve!.push({ time: new Date().toISOString(), equity });
-      } else {
-        liquidateAllOpenPositions(user, quoteMap, 'STOP_OUT');
-        user.challengePhase = 'PHASE_2';
-        user.demoBalanceUsd = accountSize;
-        user.dailyStartEquityUsd = accountSize;
-        user.dailyStartDate = today;
-        user.tradingDays = [];
-        user.equityCurve = [{ time: new Date().toISOString(), equity: accountSize }];
+        userMutated = true;
       }
-      mutated = true;
-    } else if (
-      user.challengePhase === 'PHASE_2' &&
-      profitPct >= rules.phase2TargetPct &&
-      daysCount >= rules.minTradingDays
-    ) {
-      user.challengePhase = 'FUNDED';
-      user.fundedAt = new Date().toISOString();
-      user.equityCurve!.push({ time: new Date().toISOString(), equity });
-      mutated = true;
+    }
+
+    if (userMutated) {
+      anyMutated = true;
+      markDirty({ userUid: user.uid });
     }
   }
 
-  if (mutated) {
-    persistStore();
-  }
+  return anyMutated;
 }
 
 export function startPropFirmChallenge(uid: string, requestedSize?: number): UserLedger {
@@ -725,7 +1143,7 @@ export function startPropFirmChallenge(uid: string, requestedSize?: number): Use
   user.equityCurve = [{ time: nowIso, equity: size }];
   user.demoBalanceUsd = size;
   user.demoTrades = [];
-  persistStore();
+  markDirty({ userUid: uid });
   return user;
 }
 
@@ -770,7 +1188,9 @@ export function getServerCompetitionStandings(
       equityUsd,
       profitPct,
       winRate,
-      tradesCount: u.demoTrades.filter((t) => t.status === 'open' || t.status === 'closed').length,
+      tradesCount: u.demoTrades.filter(
+        (t) => t.status === 'open' || t.status === 'closed',
+      ).length,
       tradingDaysCount: u.tradingDays?.length || 0,
       challengeAccountSize: size,
       challengePhase: phase,
@@ -806,7 +1226,6 @@ export function computeTradePnlUsd(
   if (symbol === 'USD/NGN') {
     return Number(((diff / currentPrice) * lotSize * 10000).toFixed(2));
   }
-  // Standard XXX/USD pairs (EUR/USD, GBP/USD, AUD/USD)
   return Number((diff * lotSize * 100000).toFixed(2));
 }
 
@@ -869,13 +1288,36 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
   }
 
   const size = Math.round(Number(input.accountSize));
-  const safeSize = Number.isFinite(size) && size >= 1000 && size <= 500000 ? size : 10000;
+  const safeSize =
+    Number.isFinite(size) && size >= 1000 && size <= 500000 ? size : 10000;
   const rules: PropAccountRules = {
-    profitTargetPct: clampNum(input.rules?.profitTargetPct, 1, 50, DEFAULT_RULES.profitTargetPct),
-    phase2TargetPct: clampNum(input.rules?.phase2TargetPct, 0, 50, DEFAULT_RULES.phase2TargetPct),
-    maxDailyLossPct: clampNum(input.rules?.maxDailyLossPct, 1, 20, DEFAULT_RULES.maxDailyLossPct),
-    maxDrawdownPct: clampNum(input.rules?.maxDrawdownPct, 2, 30, DEFAULT_RULES.maxDrawdownPct),
-    minTradingDays: Math.round(clampNum(input.rules?.minTradingDays, 0, 30, DEFAULT_RULES.minTradingDays)),
+    profitTargetPct: clampNum(
+      input.rules?.profitTargetPct,
+      1,
+      50,
+      DEFAULT_RULES.profitTargetPct,
+    ),
+    phase2TargetPct: clampNum(
+      input.rules?.phase2TargetPct,
+      0,
+      50,
+      DEFAULT_RULES.phase2TargetPct,
+    ),
+    maxDailyLossPct: clampNum(
+      input.rules?.maxDailyLossPct,
+      1,
+      20,
+      DEFAULT_RULES.maxDailyLossPct,
+    ),
+    maxDrawdownPct: clampNum(
+      input.rules?.maxDrawdownPct,
+      2,
+      30,
+      DEFAULT_RULES.maxDrawdownPct,
+    ),
+    minTradingDays: Math.round(
+      clampNum(input.rules?.minTradingDays, 0, 30, DEFAULT_RULES.minTradingDays),
+    ),
   };
 
   const loginId = generateLoginId(store.issuedAccounts);
@@ -887,9 +1329,13 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
   const hash = hashPasswordScrypt(plainPassword, salt);
   const accountId = `prop_${loginId.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
   const nowIso = new Date().toISOString();
-  const traderName = (input.traderName || 'Competition Trader').trim().slice(0, 80) || 'Competition Trader';
+  const traderName =
+    (input.traderName || 'Competition Trader').trim().slice(0, 80) ||
+    'Competition Trader';
   const traderEmail = (input.traderEmail || '').trim().slice(0, 160);
-  const competitionName = (input.competitionName || 'Usy FX Competition').trim().slice(0, 80) || 'Usy FX Competition';
+  const competitionName =
+    (input.competitionName || 'Usy FX Competition').trim().slice(0, 80) ||
+    'Usy FX Competition';
 
   const issued: IssuedPropAccount = {
     accountId,
@@ -934,7 +1380,7 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     vtuOrders: [],
   };
 
-  persistStore();
+  markDirty({ userUid: accountId, accountLoginId: loginId });
   return {
     alreadyProvisioned: false,
     loginId,
@@ -952,7 +1398,9 @@ function clampNum(val: unknown, min: number, max: number, fallback: number): num
 export function verifyPropFirmCredentials(
   loginIdRaw: string,
   passwordRaw: string,
-): { ok: true; account: IssuedPropAccount } | { ok: false; error: string; statusCode: number } {
+):
+  | { ok: true; account: IssuedPropAccount }
+  | { ok: false; error: string; statusCode: number } {
   const store = ensureStore();
   const key = loginIdRaw.trim().toUpperCase();
   const acct = store.issuedAccounts[key];
@@ -965,10 +1413,14 @@ export function verifyPropFirmCredentials(
     return { ok: false, error: 'Invalid Login ID or Password.', statusCode: 401 };
   }
   if (acct.status === 'suspended') {
-    return { ok: false, error: 'This competition account is currently suspended.', statusCode: 403 };
+    return {
+      ok: false,
+      error: 'This competition account is currently suspended.',
+      statusCode: 403,
+    };
   }
   acct.lastLoginAt = new Date().toISOString();
-  persistStore();
+  markDirty({ accountLoginId: key });
   return { ok: true, account: acct };
 }
 
@@ -994,7 +1446,9 @@ export function listIssuedPropFirmAccounts(
           floating += computeTradePnlUsd(tr.symbol, tr.side, tr.lotSize, tr.entryPrice, px);
         }
       }
-      const equityUsd = ledger ? Number((ledger.demoBalanceUsd + floating).toFixed(2)) : a.accountSize;
+      const equityUsd = ledger
+        ? Number((ledger.demoBalanceUsd + floating).toFixed(2))
+        : a.accountSize;
       const profitPct = Number((((equityUsd - a.accountSize) / a.accountSize) * 100).toFixed(2));
       return {
         accountId: a.accountId,
@@ -1042,10 +1496,10 @@ export function updateIssuedPropFirmAccountStatus(
       ledger.equityCurve = [{ time: nowIso, equity: acct.accountSize }];
       ledger.demoBalanceUsd = acct.accountSize;
       ledger.demoTrades = [];
+      markDirty({ userUid: acct.accountId });
     }
     acct.status = 'active';
   }
-  persistStore();
+  markDirty({ accountLoginId: key });
   return { ok: true };
 }
-

@@ -172,6 +172,18 @@
     "/academy_spots/{spotId}": {
       "schema": { "$ref": "#/entities/AcademySpot" },
       "description": "Nigerian academy hub locations for OpenStreetMap"
+    },
+    "/propfirm_accounts/{loginId}": {
+      "description": "Server-only (Admin SDK) issued UFX-XXXXXX competition accounts with scrypt password hashes and rules; denied to clients by firestore.rules"
+    },
+    "/server_ledgers/{userId}": {
+      "description": "Server-only (Admin SDK) trader balances, equity curves, leverage, and trade history; denied to clients by firestore.rules"
+    },
+    "/server_processed_refs/{refHash}": {
+      "description": "Server-only (Admin SDK) processed payment reference registry for idempotency; denied to clients by firestore.rules"
+    },
+    "/server_pending_intents/{refHash}": {
+      "description": "Server-only (Admin SDK) pending Paystack payment intents; denied to clients by firestore.rules"
     }
   }
 }

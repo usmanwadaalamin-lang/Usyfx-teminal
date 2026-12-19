@@ -5,8 +5,7 @@ import http from 'http';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { getAdminAuth } from './server/firebaseAdmin.ts';
 import {
   addDemoTrade,
   cancelPendingTrade,
@@ -14,13 +13,18 @@ import {
   computeRequiredMarginUsd,
   computeTradePnlUsd,
   evaluateMarketTriggers,
+  findIssuedAccountByPaymentRefFromFirestore,
+  flushLedgerWrites,
   getIssuedPropFirmAccountById,
   getOrCreateUserLedger,
   getPropFirmStatus,
   getServerCompetitionStandings,
+  getStorageStatus,
+  initLedgerStore,
   issuePropFirmAccount,
   listIssuedPropFirmAccounts,
   modifyDemoTradeLevels,
+  refreshIssuedAccountFromFirestore,
   resetDemoAccount,
   setAccountLeverage,
   startPropFirmChallenge,
@@ -30,8 +34,14 @@ import {
 import { getLiveMarketQuotes, getSymbolCandles } from './server/marketService.ts';
 
 const ADMIN_EMAIL = 'usmanwadaalamin@gmail.com';
+const CONFIGURED_SESSION_SECRET = (process.env.PROPFIRM_SESSION_SECRET || '').trim();
+if (!CONFIGURED_SESSION_SECRET) {
+  console.warn(
+    '[Auth] PROPFIRM_SESSION_SECRET is not set. Using a temporary in-memory key; active UFX-XXXXXX login sessions will reset after server restarts. Set PROPFIRM_SESSION_SECRET in your environment.',
+  );
+}
 const SESSION_SIGNING_KEY =
-  process.env.PROPFIRM_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+  CONFIGURED_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const PROP_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const LOGIN_RATE_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 8;
@@ -100,23 +110,10 @@ function checkLoginRateLimit(key: string): boolean {
   return true;
 }
 
-const PORT = Number(process.env.PORT) || 3000;
-
-// Load Firebase projectId from firebase-applet-config.json for verifyIdToken (requires no IAM)
-let firebaseProjectId = '';
-try {
-  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(cfgPath)) {
-    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: string };
-    firebaseProjectId = cfg.projectId || '';
-  }
-} catch (err) {
-  console.error('Failed to read firebase-applet-config.json:', err);
-}
-
-if (firebaseProjectId && !getApps().length) {
-  initializeApp({ projectId: firebaseProjectId });
-}
+// In dev preview, bind strictly to port 3000 so a host proxy exporting PORT=8080 doesn't collide;
+// in production (e.g. Render), honor process.env.PORT.
+const PORT =
+  process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || 3000 : 3000;
 
 interface AuthedUser {
   uid: string;
@@ -162,7 +159,7 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     return;
   }
   try {
-    const decoded = await getAuth().verifyIdToken(rawToken);
+    const decoded = await getAdminAuth().verifyIdToken(rawToken);
     req.user = {
       uid: decoded.uid,
       email: decoded.email || '',
@@ -183,7 +180,7 @@ async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunctio
     return;
   }
   try {
-    const decoded = await getAuth().verifyIdToken(match[1].trim());
+    const decoded = await getAdminAuth().verifyIdToken(match[1].trim());
     if (decoded.email !== ADMIN_EMAIL) {
       res.status(403).json({ error: 'Admin access denied.' });
       return;
@@ -200,14 +197,19 @@ async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunctio
 }
 
 async function startServer() {
+  await initLedgerStore();
+
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
+    const storage = getStorageStatus();
     res.json({
       ok: true,
       brand: 'Usy FX Academy',
       mode: 'trading-no-api-keys',
+      storage: storage.mode,
+      sessionSecretConfigured: Boolean(CONFIGURED_SESSION_SECRET),
     });
   });
 
@@ -421,7 +423,13 @@ async function startServer() {
       user.email,
     );
 
-    res.json({ trade });
+    try {
+      await flushLedgerWrites();
+      res.json({ trade });
+    } catch (err) {
+      console.error('Failed to persist trade:', err);
+      res.status(503).json({ error: 'Unable to save trade to database right now.' });
+    }
   });
 
   app.post('/api/demo/modify', requireAuth, async (req: AuthedRequest, res) => {
@@ -477,10 +485,16 @@ async function startServer() {
     }
 
     const updated = modifyDemoTradeLevels(user.uid, tradeId, cleanSL, cleanTP);
-    res.json({ trade: updated });
+    try {
+      await flushLedgerWrites();
+      res.json({ trade: updated });
+    } catch (err) {
+      console.error('Failed to persist trade modification:', err);
+      res.status(503).json({ error: 'Unable to save changes to database.' });
+    }
   });
 
-  app.post('/api/demo/cancel', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/demo/cancel', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { tradeId } = req.body as { tradeId?: string };
     if (!tradeId || typeof tradeId !== 'string') {
@@ -492,14 +506,26 @@ async function startServer() {
       res.status(404).json({ error: 'Pending order not found.' });
       return;
     }
-    res.json({ ok: true });
+    try {
+      await flushLedgerWrites();
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Failed to persist cancel order:', err);
+      res.status(503).json({ error: 'Unable to save changes to database.' });
+    }
   });
 
-  app.post('/api/account/leverage', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/account/leverage', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { leverage } = req.body as { leverage?: number };
     const updated = setAccountLeverage(user.uid, Number(leverage));
-    res.json({ leverage: updated.leverage || 100 });
+    try {
+      await flushLedgerWrites();
+      res.json({ leverage: updated.leverage || 100 });
+    } catch (err) {
+      console.error('Failed to persist leverage update:', err);
+      res.status(503).json({ error: 'Unable to save changes to database.' });
+    }
   });
 
   app.post('/api/demo/close', requireAuth, async (req: AuthedRequest, res) => {
@@ -527,10 +553,16 @@ async function startServer() {
       exitPrice,
     );
     const closed = closeDemoTrade(user.uid, tradeId, exitPrice, pnlUsd, 'MANUAL');
-    res.json({ trade: closed });
+    try {
+      await flushLedgerWrites();
+      res.json({ trade: closed });
+    } catch (err) {
+      console.error('Failed to persist closed trade:', err);
+      res.status(503).json({ error: 'Unable to save closed trade to database.' });
+    }
   });
 
-  app.post('/api/demo/reset', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/demo/reset', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     if (user.isPropAccount) {
       res.status(403).json({
@@ -539,13 +571,19 @@ async function startServer() {
       return;
     }
     const ledger = resetDemoAccount(user.uid);
-    res.json({
-      demoBalanceUsd: ledger.demoBalanceUsd,
-      propFirm: getPropFirmStatus(ledger, ledger.demoBalanceUsd),
-    });
+    try {
+      await flushLedgerWrites();
+      res.json({
+        demoBalanceUsd: ledger.demoBalanceUsd,
+        propFirm: getPropFirmStatus(ledger, ledger.demoBalanceUsd),
+      });
+    } catch (err) {
+      console.error('Failed to persist demo reset:', err);
+      res.status(503).json({ error: 'Unable to save reset to database.' });
+    }
   });
 
-  app.post('/api/challenge/start', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/challenge/start', requireAuth, async (req: AuthedRequest, res) => {
     const user = req.user!;
     if (user.isPropAccount) {
       res.status(403).json({
@@ -555,14 +593,20 @@ async function startServer() {
     }
     const { accountSize } = req.body as { accountSize?: number };
     const ledger = startPropFirmChallenge(user.uid, Number(accountSize));
-    res.json({
-      demoBalanceUsd: ledger.demoBalanceUsd,
-      propFirm: getPropFirmStatus(ledger, ledger.demoBalanceUsd),
-    });
+    try {
+      await flushLedgerWrites();
+      res.json({
+        demoBalanceUsd: ledger.demoBalanceUsd,
+        propFirm: getPropFirmStatus(ledger, ledger.demoBalanceUsd),
+      });
+    } catch (err) {
+      console.error('Failed to persist challenge start:', err);
+      res.status(503).json({ error: 'Unable to save challenge to database.' });
+    }
   });
 
   // External Registration / Payment App Provisioning Endpoint (Server-to-Server Secret Auth)
-  app.post('/api/propfirm/provision', (req: Request, res: Response) => {
+  app.post('/api/propfirm/provision', async (req: Request, res: Response) => {
     const configuredSecret = (process.env.PROPFIRM_API_SECRET || '').trim();
     if (!configuredSecret) {
       res.status(503).json({
@@ -601,36 +645,63 @@ async function startServer() {
       return;
     }
 
-    const result = issuePropFirmAccount({
-      accountSize: size,
-      traderName: body.traderName,
-      traderEmail: body.traderEmail,
-      competitionName: body.competitionName,
-      paymentReference: body.paymentReference || body.externalOrderId || null,
-      customPassword: body.customPassword,
-      rules: {
-        profitTargetPct: body.profitTargetPct,
-        phase2TargetPct: body.phase2TargetPct,
-        maxDailyLossPct: body.maxDailyLossPct,
-        maxDrawdownPct: body.maxDrawdownPct,
-        minTradingDays: body.minTradingDays,
-      },
-    });
+    try {
+      const paymentRef = body.paymentReference || body.externalOrderId || null;
+      if (paymentRef) {
+        const existingRemote = await findIssuedAccountByPaymentRefFromFirestore(paymentRef);
+        if (existingRemote) {
+          res.status(200).json({
+            ok: true,
+            alreadyProvisioned: true,
+            loginId: existingRemote.loginId,
+            password: null,
+            accountSize: existingRemote.accountSize,
+            competitionName: existingRemote.competitionName,
+            phase: 'PHASE_1',
+            rules: existingRemote.rules,
+          });
+          return;
+        }
+      }
 
-    res.status(result.alreadyProvisioned ? 200 : 201).json({
-      ok: true,
-      alreadyProvisioned: result.alreadyProvisioned,
-      loginId: result.loginId,
-      password: result.password,
-      accountSize: result.account.accountSize,
-      competitionName: result.account.competitionName,
-      phase: 'PHASE_1',
-      rules: result.account.rules,
-    });
+      const result = issuePropFirmAccount({
+        accountSize: size,
+        traderName: body.traderName,
+        traderEmail: body.traderEmail,
+        competitionName: body.competitionName,
+        paymentReference: paymentRef,
+        customPassword: body.customPassword,
+        rules: {
+          profitTargetPct: body.profitTargetPct,
+          phase2TargetPct: body.phase2TargetPct,
+          maxDailyLossPct: body.maxDailyLossPct,
+          maxDrawdownPct: body.maxDrawdownPct,
+          minTradingDays: body.minTradingDays,
+        },
+      });
+
+      await flushLedgerWrites();
+
+      res.status(result.alreadyProvisioned ? 200 : 201).json({
+        ok: true,
+        alreadyProvisioned: result.alreadyProvisioned,
+        loginId: result.loginId,
+        password: result.password,
+        accountSize: result.account.accountSize,
+        competitionName: result.account.competitionName,
+        phase: 'PHASE_1',
+        rules: result.account.rules,
+      });
+    } catch (err) {
+      console.error('Provisioning persistence error:', err);
+      res.status(503).json({
+        error: 'Unable to persist competition account to database right now. Please retry.',
+      });
+    }
   });
 
   // MT5-Style Competition Account Login (Login ID + Password)
-  app.post('/api/propfirm/login', (req: Request, res: Response) => {
+  app.post('/api/propfirm/login', async (req: Request, res: Response) => {
     const body = req.body as { loginId?: string; password?: string };
     const loginId = typeof body?.loginId === 'string' ? body.loginId.trim() : '';
     const password = typeof body?.password === 'string' ? body.password : '';
@@ -648,6 +719,12 @@ async function startServer() {
       return;
     }
 
+    try {
+      await refreshIssuedAccountFromFirestore(loginId);
+    } catch (err) {
+      console.error('Firestore refresh on login failed:', err);
+    }
+
     const check = verifyPropFirmCredentials(loginId, password);
     if (!check.ok) {
       res.status(check.statusCode).json({ error: check.error });
@@ -655,6 +732,11 @@ async function startServer() {
     }
 
     loginAttempts.delete(rateKey);
+    try {
+      await flushLedgerWrites();
+    } catch (err) {
+      console.error('Failed to persist lastLoginAt:', err);
+    }
     const token = signPropSessionToken(check.account.accountId, check.account.loginId);
     res.json({
       token,
@@ -682,7 +764,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/propfirm/issue', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/propfirm/issue', requireAdmin, async (req: AuthedRequest, res) => {
     const body = req.body as {
       accountSize?: number;
       traderName?: string;
@@ -700,30 +782,36 @@ async function startServer() {
       res.status(400).json({ error: 'Account size must be between $1,000 and $500,000.' });
       return;
     }
-    const result = issuePropFirmAccount({
-      accountSize: size,
-      traderName: body.traderName,
-      traderEmail: body.traderEmail,
-      competitionName: body.competitionName,
-      customPassword: body.customPassword,
-      rules: {
-        profitTargetPct: body.profitTargetPct,
-        phase2TargetPct: body.phase2TargetPct,
-        maxDailyLossPct: body.maxDailyLossPct,
-        maxDrawdownPct: body.maxDrawdownPct,
-        minTradingDays: body.minTradingDays,
-      },
-    });
-    res.status(201).json({
-      loginId: result.loginId,
-      password: result.password,
-      accountSize: result.account.accountSize,
-      competitionName: result.account.competitionName,
-      rules: result.account.rules,
-    });
+    try {
+      const result = issuePropFirmAccount({
+        accountSize: size,
+        traderName: body.traderName,
+        traderEmail: body.traderEmail,
+        competitionName: body.competitionName,
+        customPassword: body.customPassword,
+        rules: {
+          profitTargetPct: body.profitTargetPct,
+          phase2TargetPct: body.phase2TargetPct,
+          maxDailyLossPct: body.maxDailyLossPct,
+          maxDrawdownPct: body.maxDrawdownPct,
+          minTradingDays: body.minTradingDays,
+        },
+      });
+      await flushLedgerWrites();
+      res.status(201).json({
+        loginId: result.loginId,
+        password: result.password,
+        accountSize: result.account.accountSize,
+        competitionName: result.account.competitionName,
+        rules: result.account.rules,
+      });
+    } catch (err) {
+      console.error('Admin issue persistence error:', err);
+      res.status(503).json({ error: 'Unable to save new competition account to database.' });
+    }
   });
 
-  app.post('/api/admin/propfirm/status', requireAdmin, (req: AuthedRequest, res) => {
+  app.post('/api/admin/propfirm/status', requireAdmin, async (req: AuthedRequest, res) => {
     const body = req.body as { loginId?: string; action?: 'suspend' | 'activate' | 'reset' };
     if (
       typeof body?.loginId !== 'string' ||
@@ -737,7 +825,13 @@ async function startServer() {
       res.status(404).json({ error: updated.error });
       return;
     }
-    res.json({ ok: true });
+    try {
+      await flushLedgerWrites();
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Admin status persistence error:', err);
+      res.status(503).json({ error: 'Unable to save status change to database.' });
+    }
   });
 
   app.get('/api/competition/leaderboard', requireAuth, async (_req, res) => {
@@ -861,9 +955,35 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     });
   }
 
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`Port ${PORT} is already in use by another running server instance.`);
+      process.exit(1);
+    }
+    console.error('HTTP server error:', err);
+    process.exit(1);
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Usy FX Academy trading server listening on http://0.0.0.0:${PORT}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}, flushing ledger and closing HTTP server...`);
+    void flushLedgerWrites()
+      .catch((err) => console.error('Shutdown flush error:', err))
+      .finally(() => {
+        httpServer.close(() => {
+          process.exit(0);
+        });
+        setTimeout(() => process.exit(0), 2000).unref();
+      });
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

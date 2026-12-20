@@ -22,12 +22,13 @@ import {
   X,
 } from 'lucide-react';
 import { DISCLAIMER_TEXT, Lang } from '../lib/i18n';
+import { ChartDrawing, TOOL_META } from '../lib/drawings';
 import {
   analyzeMarketStructure,
   calculateRecommendedLotSize,
 } from '../lib/technicals';
 import { AccountSummary, CandlePoint, MarketQuote } from '../types';
-import { ChartTypeMode, IndicatorConfig, PriceAlertItem } from './CandleChart';
+import { ChartTypeMode, DEFAULT_INDICATORS, IndicatorConfig, PriceAlertItem } from './CandleChart';
 
 export type HubPanel =
   | 'home'
@@ -47,6 +48,7 @@ export type HubPanel =
 
 interface Props {
   lang: Lang;
+  initialPanel?: HubPanel;
   symbol: string;
   timeframe: string;
   quotes: MarketQuote[];
@@ -60,6 +62,9 @@ interface Props {
   onSetIndicators: (cfg: IndicatorConfig) => void;
   drawnLevels: number[];
   onSetDrawnLevels: (levels: number[]) => void;
+  drawings?: ChartDrawing[];
+  onDeleteDrawing?: (id: string) => void;
+  onClearDrawings?: () => void;
   alerts: PriceAlertItem[];
   onAddAlert: (alert: Omit<PriceAlertItem, 'id'>) => void;
   onDeleteAlert: (id: string) => void;
@@ -87,6 +92,7 @@ function getSessionStatus() {
 
 export const AnalysisHubSheet: React.FC<Props> = ({
   lang,
+  initialPanel = 'home',
   symbol,
   timeframe,
   quotes,
@@ -100,6 +106,9 @@ export const AnalysisHubSheet: React.FC<Props> = ({
   onSetIndicators,
   drawnLevels,
   onSetDrawnLevels,
+  drawings = [],
+  onDeleteDrawing,
+  onClearDrawings,
   alerts,
   onAddAlert,
   onDeleteAlert,
@@ -114,7 +123,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
   onClose,
   onNotify,
 }) => {
-  const [panel, setPanel] = useState<HubPanel>('home');
+  const [panel, setPanel] = useState<HubPanel>(initialPanel);
   const activeQuote = quotes.find((q) => q.symbol === symbol) || quotes[0];
   const decimals = activeQuote?.decimals ?? 5;
 
@@ -264,14 +273,13 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                   type="button"
                   onClick={() => {
                     onSetIndicators({
+                      ...DEFAULT_INDICATORS,
                       ema20: true,
                       ema50: true,
-                      sma20: false,
-                      bb: false,
                       showGrid: true,
                     });
                     onSetChartType('candles');
-                    onNotify(lang === 'ha' ? 'An saita tsarin asali.' : 'Layout reset to default.');
+                    onNotify('Layout reset to default.');
                   }}
                   className={`${tileCls} min-h-[72px]`}
                 >
@@ -501,45 +509,104 @@ export const AnalysisHubSheet: React.FC<Props> = ({
 
           {/* INDICATORS SUB-PANEL */}
           {panel === 'indicators' && (
-            <div className="space-y-2.5">
-              {(
-                [
-                  { key: 'ema20', label: 'EMA 20 (Fast Trend)', val: analysis.ema20, color: 'text-amber-400' },
-                  { key: 'ema50', label: 'EMA 50 (Slow Trend)', val: analysis.ema50, color: 'text-sky-400' },
-                  { key: 'sma20', label: 'SMA 20 (Moving Avg)', val: analysis.sma20, color: 'text-purple-400' },
-                  {
-                    key: 'bb',
-                    label: 'Bollinger Bands (20, 2)',
-                    val: analysis.bbUpper && analysis.bbLower ? `${analysis.bbLower} – ${analysis.bbUpper}` : null,
-                    color: 'text-zinc-300',
-                  },
-                ] as const
-              ).map((item) => {
-                const active = indicators[item.key];
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() => {
-                      onSetIndicators({ ...indicators, [item.key]: !active });
-                      onSetChartMode('native');
-                    }}
-                    className="w-full rounded-xl bg-[#1E1F23] border border-white/[0.06] px-3.5 py-3 flex items-center justify-between text-left"
-                  >
-                    <div>
-                      <p className={`text-sm font-semibold ${item.color}`}>{item.label}</p>
-                      <p className="text-[11px] font-mono text-zinc-400">{item.val ?? '--'}</p>
-                    </div>
-                    <span
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
-                        active ? 'bg-[#089981] text-white' : 'bg-zinc-800 text-zinc-400'
-                      }`}
+            <div className="space-y-3">
+              <div className="space-y-2">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 px-0.5">
+                  Trend & Price Overlays
+                </p>
+                {(
+                  [
+                    { key: 'ema20', label: 'EMA 20 (Fast Trend)', val: analysis.ema20, color: 'text-amber-400' },
+                    { key: 'ema50', label: 'EMA 50 (Swing Trend)', val: analysis.ema50, color: 'text-sky-400' },
+                    { key: 'ema200', label: 'EMA 200 (Major Trend)', val: analysis.ema200, color: 'text-pink-400' },
+                    { key: 'sma20', label: 'SMA 20 (Moving Avg)', val: analysis.sma20, color: 'text-purple-400' },
+                    { key: 'sma50', label: 'SMA 50 (Moving Avg)', val: analysis.sma50, color: 'text-teal-400' },
+                    {
+                      key: 'bb',
+                      label: 'Bollinger Bands (20, 2)',
+                      val: analysis.bbUpper && analysis.bbLower ? `${analysis.bbLower} – ${analysis.bbUpper}` : null,
+                      color: 'text-blue-400',
+                    },
+                    { key: 'vwap', label: 'VWAP (Intraday)', val: analysis.vwap, color: 'text-orange-400' },
+                    { key: 'volume', label: 'Volume (Tick Activity)', val: 'Histogram overlay', color: 'text-emerald-400' },
+                  ] as const
+                ).map((item) => {
+                  const active = indicators[item.key];
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => {
+                        onSetIndicators({ ...indicators, [item.key]: !active });
+                        onSetChartMode('native');
+                      }}
+                      className="w-full rounded-xl bg-[#1E1F23] border border-white/[0.06] px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#26282F] transition"
                     >
-                      {active ? 'ON' : 'OFF'}
-                    </span>
-                  </button>
-                );
-              })}
+                      <div>
+                        <p className={`text-sm font-semibold ${item.color}`}>{item.label}</p>
+                        <p className="text-[11px] font-mono text-zinc-400">{item.val ?? '--'}</p>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
+                          active ? 'bg-[#2962FF] text-white' : 'bg-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        {active ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 px-0.5">
+                  Oscillator Sub-Panes (Below Chart)
+                </p>
+                {(
+                  [
+                    {
+                      key: 'rsi',
+                      label: 'RSI (14)',
+                      val: analysis.rsi !== null ? `${analysis.rsi} · ${analysis.rsiZone}` : 'Relative Strength Index',
+                      color: 'text-purple-400',
+                    },
+                    {
+                      key: 'macd',
+                      label: 'MACD (12, 26, 9)',
+                      val:
+                        analysis.macd !== null && analysis.macdSignal !== null
+                          ? `${analysis.macd} / Sig ${analysis.macdSignal}`
+                          : 'Momentum & Signal Histogram',
+                      color: 'text-blue-400',
+                    },
+                  ] as const
+                ).map((item) => {
+                  const active = indicators[item.key];
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => {
+                        onSetIndicators({ ...indicators, [item.key]: !active });
+                        onSetChartMode('native');
+                      }}
+                      className="w-full rounded-xl bg-[#1E1F23] border border-white/[0.06] px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#26282F] transition"
+                    >
+                      <div>
+                        <p className={`text-sm font-semibold ${item.color}`}>{item.label}</p>
+                        <p className="text-[11px] font-mono text-zinc-400">{item.val}</p>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
+                          active ? 'bg-[#2962FF] text-white' : 'bg-zinc-800 text-zinc-400'
+                        }`}
+                      >
+                        {active ? 'ON' : 'OFF'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
               <button
                 type="button"
@@ -549,12 +616,12 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                   if (analysis.resistance) next.push(analysis.resistance);
                   onSetDrawnLevels(next);
                   onSetChartMode('native');
-                  onNotify(lang === 'ha' ? 'An sanya layukan Support & Resistance.' : 'Auto S/R lines pinned.');
+                  onNotify('Auto S/R lines pinned.');
                   onClose();
                 }}
-                className="w-full min-h-[44px] rounded-xl bg-purple-600/25 border border-purple-500/40 text-xs font-bold text-purple-200"
+                className="w-full min-h-[44px] rounded-xl bg-purple-600/25 border border-purple-500/40 text-xs font-bold text-purple-200 hover:bg-purple-600/35 transition"
               >
-                {lang === 'ha' ? 'Sanya Support & Resistance na Atomatik' : 'Pin Auto Support & Resistance'}
+                Pin Auto Support & Resistance
               </button>
             </div>
           )}
@@ -671,20 +738,24 @@ export const AnalysisHubSheet: React.FC<Props> = ({
             <div className="space-y-2">
               {[
                 {
-                  name: 'Trend Pro (EMA 20 + 50)',
-                  cfg: { ema20: true, ema50: true, sma20: false, bb: false, showGrid: true },
+                  name: 'TradingView Smart Money (EMA 20/200 + VWAP + RSI)',
+                  cfg: { ...DEFAULT_INDICATORS, ema20: true, ema200: true, vwap: true, rsi: true, showGrid: true },
                 },
                 {
-                  name: 'Volatility Scalper (EMA 20 + BB)',
-                  cfg: { ema20: true, ema50: false, sma20: false, bb: true, showGrid: true },
+                  name: 'Momentum Scalper (EMA 20/50 + MACD + Volume)',
+                  cfg: { ...DEFAULT_INDICATORS, ema20: true, ema50: true, macd: true, volume: true, showGrid: true },
+                },
+                {
+                  name: 'Volatility Bands (EMA 20 + BB + RSI)',
+                  cfg: { ...DEFAULT_INDICATORS, ema20: true, bb: true, rsi: true, showGrid: true },
+                },
+                {
+                  name: 'Full Confluence (EMA 20/50 + BB + RSI + MACD)',
+                  cfg: { ...DEFAULT_INDICATORS, ema20: true, ema50: true, bb: true, rsi: true, macd: true, showGrid: true },
                 },
                 {
                   name: 'Clean Naked Price Action',
-                  cfg: { ema20: false, ema50: false, sma20: false, bb: false, showGrid: false },
-                },
-                {
-                  name: 'Full Confluence (EMA + SMA + BB)',
-                  cfg: { ema20: true, ema50: true, sma20: true, bb: true, showGrid: true },
+                  cfg: { ...DEFAULT_INDICATORS, showGrid: false },
                 },
               ].map((tpl) => (
                 <button
@@ -696,7 +767,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                     onNotify(`Applied template: ${tpl.name}`);
                     onClose();
                   }}
-                  className="w-full min-h-[48px] rounded-xl bg-[#1E1F23] hover:bg-[#27282E] px-4 text-left text-sm font-semibold text-white border border-white/[0.06]"
+                  className="w-full min-h-[48px] rounded-xl bg-[#1E1F23] hover:bg-[#27282E] px-4 py-2 text-left text-xs font-semibold text-white border border-white/[0.06]"
                 >
                   {tpl.name}
                 </button>
@@ -711,6 +782,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                 [
                   { id: 'candles', label: 'Candles' },
                   { id: 'hollow', label: 'Hollow Candles' },
+                  { id: 'bars', label: 'Bars (OHLC)' },
                   { id: 'line', label: 'Line Chart' },
                   { id: 'area', label: 'Area Chart' },
                 ] as const
@@ -723,9 +795,9 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                     onSetChartMode('native');
                     onClose();
                   }}
-                  className={`min-h-[60px] rounded-xl border text-sm font-semibold ${
+                  className={`min-h-[58px] rounded-xl border text-sm font-semibold ${
                     chartType === ct.id
-                      ? 'border-[#089981] bg-[#089981]/20 text-white'
+                      ? 'border-[#2962FF] bg-[#2962FF]/20 text-white'
                       : 'border-white/[0.06] bg-[#1E1F23] text-zinc-200'
                   }`}
                 >
@@ -739,7 +811,51 @@ export const AnalysisHubSheet: React.FC<Props> = ({
           {panel === 'objectTree' && (
             <div className="space-y-2 text-xs">
               <div className="rounded-xl bg-[#1E1F23] p-3 space-y-2">
-                <p className="text-[11px] font-bold text-zinc-400 uppercase">Drawn S/R Lines ({drawnLevels.length})</p>
+                <div className="flex items-center justify-between">
+                  <p className="text-[11px] font-bold text-zinc-400 uppercase">
+                    Drawings ({drawings.length})
+                  </p>
+                  {drawings.length > 0 && onClearDrawings && (
+                    <button
+                      type="button"
+                      onClick={onClearDrawings}
+                      className="text-[10px] font-semibold text-[#F23645] hover:underline"
+                    >
+                      Clear All
+                    </button>
+                  )}
+                </div>
+                {drawings.length === 0 ? (
+                  <p className="text-zinc-500">No custom drawings yet. Tap the pencil tool on the chart.</p>
+                ) : (
+                  drawings.map((drw) => (
+                    <div key={drw.id} className="flex items-center justify-between gap-2 font-mono">
+                      <span className="flex items-center gap-1.5 text-zinc-200 truncate">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: drw.color }}
+                        />
+                        <span className="truncate">
+                          {TOOL_META[drw.tool]?.label || drw.tool}
+                          {drw.text ? ` "${drw.text}"` : drw.points[0] ? ` @ ${drw.points[0].price}` : ''}
+                        </span>
+                      </span>
+                      {onDeleteDrawing && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteDrawing(drw.id)}
+                          className="text-zinc-400 hover:text-[#F23645] shrink-0"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="rounded-xl bg-[#1E1F23] p-3 space-y-2">
+                <p className="text-[11px] font-bold text-zinc-400 uppercase">Auto S/R Lines ({drawnLevels.length})</p>
                 {drawnLevels.length === 0 ? (
                   <p className="text-zinc-500">None pinned.</p>
                 ) : (
@@ -757,6 +873,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                   ))
                 )}
               </div>
+
               <div className="rounded-xl bg-[#1E1F23] p-3 space-y-1.5">
                 <p className="text-[11px] font-bold text-zinc-400 uppercase">Open Order Lines ({openOrdersForPair.length})</p>
                 {openOrdersForPair.length === 0 ? (
@@ -769,14 +886,21 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                   ))
                 )}
               </div>
+
               <div className="rounded-xl bg-[#1E1F23] p-3 space-y-1.5">
                 <p className="text-[11px] font-bold text-zinc-400 uppercase">Active Indicators</p>
                 <p className="text-zinc-200">
                   {[
                     indicators.ema20 && 'EMA 20',
                     indicators.ema50 && 'EMA 50',
+                    indicators.ema200 && 'EMA 200',
                     indicators.sma20 && 'SMA 20',
+                    indicators.sma50 && 'SMA 50',
                     indicators.bb && 'Bollinger Bands',
+                    indicators.vwap && 'VWAP',
+                    indicators.volume && 'Volume',
+                    indicators.rsi && 'RSI (14)',
+                    indicators.macd && 'MACD (12,26,9)',
                   ]
                     .filter(Boolean)
                     .join(', ') || 'None'}

@@ -17,10 +17,28 @@ import {
   X,
 } from 'lucide-react';
 import { DISCLAIMER_TEXT, Lang, UI_COPY } from '../lib/i18n';
+import {
+  ChartDrawing,
+  createDrawingId,
+  DRAWING_COLORS,
+  DrawingPoint,
+  DrawingToolType,
+  loadDrawings,
+  saveDrawings,
+  TOOL_META,
+} from '../lib/drawings';
 import { analyzeMarketStructure } from '../lib/technicals';
 import { AccountSummary, CandlePoint, DemoTradeItem, MarketQuote } from '../types';
-import { AnalysisHubSheet } from './AnalysisHubSheet';
-import { CandleChart, ChartTypeMode, IndicatorConfig, PriceAlertItem } from './CandleChart';
+import { AnalysisHubSheet, HubPanel } from './AnalysisHubSheet';
+import {
+  CandleChart,
+  ChartTypeMode,
+  DEFAULT_INDICATORS,
+  HoverOhlcInfo,
+  IndicatorConfig,
+  PriceAlertItem,
+} from './CandleChart';
+import { TradingLeftToolbar } from './TradingLeftToolbar';
 
 interface Props {
   lang: Lang;
@@ -116,13 +134,27 @@ export const TradingChartTab: React.FC<Props> = ({
   const [showSymbolPicker, setShowSymbolPicker] = useState(false);
   const [showOrderSheet, setShowOrderSheet] = useState(false);
   const [showAnalysisSheet, setShowAnalysisSheet] = useState(false);
+  const [analysisInitialPanel, setAnalysisInitialPanel] = useState<HubPanel>('home');
+  const [showBottomBar, setShowBottomBar] = useState(false);
+  const [showDrawingRail, setShowDrawingRail] = useState(false);
+  const [activeTool, setActiveTool] = useState<DrawingToolType>('cursor');
+  const [drawingColor, setDrawingColor] = useState<string>(DRAWING_COLORS[0]);
+  const [drawings, setDrawings] = useState<ChartDrawing[]>(() => loadDrawings(selectedSymbol));
+  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
+  const [pendingTextPoint, setPendingTextPoint] = useState<DrawingPoint | null>(null);
+  const [textNoteInput, setTextNoteInput] = useState('');
+  const [hoverOhlc, setHoverOhlc] = useState<HoverOhlcInfo | null>(null);
   const [chartType, setChartType] = useState<ChartTypeMode>('candles');
-  const [indicators, setIndicators] = useState<IndicatorConfig>({
-    ema20: false,
-    ema50: false,
-    sma20: false,
-    bb: false,
-    showGrid: true,
+  const [indicators, setIndicators] = useState<IndicatorConfig>(() => {
+    try {
+      const raw = localStorage.getItem('usyfx_indicators');
+      if (raw) {
+        return { ...DEFAULT_INDICATORS, ...JSON.parse(raw) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...DEFAULT_INDICATORS };
   });
   const [alerts, setAlerts] = useState<PriceAlertItem[]>(() => {
     try {
@@ -165,12 +197,60 @@ export const TradingChartTab: React.FC<Props> = ({
     return () => window.clearInterval(timer);
   }, [timeframe]);
 
-  // Clear drawn lines and reset replay when switching symbols or timeframe
+  // Clear legacy drawn lines, load per-symbol TradingView drawings, and reset replay
   useEffect(() => {
     setDrawnLevels([]);
+    setDrawings(loadDrawings(selectedSymbol));
+    setActiveTool('cursor');
+    setSelectedDrawingId(null);
     setReplayIndex(null);
     setReplayPlaying(false);
+    setHoverOhlc(null);
   }, [selectedSymbol]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('usyfx_indicators', JSON.stringify(indicators));
+    } catch {
+      // ignore storage errors
+    }
+  }, [indicators]);
+
+  const handleAddDrawing = (drw: ChartDrawing) => {
+    setDrawings((prev) => {
+      const next = [...prev, drw];
+      saveDrawings(selectedSymbol, next);
+      return next;
+    });
+    if (drw.tool !== 'hline' && drw.tool !== 'hray' && drw.tool !== 'vline') {
+      setActiveTool('cursor');
+    }
+  };
+
+  const handleDeleteDrawing = (id: string) => {
+    setDrawings((prev) => {
+      const next = prev.filter((d) => d.id !== id);
+      saveDrawings(selectedSymbol, next);
+      return next;
+    });
+    if (selectedDrawingId === id) setSelectedDrawingId(null);
+  };
+
+  const handleUndoDrawing = () => {
+    setDrawings((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.slice(0, -1);
+      saveDrawings(selectedSymbol, next);
+      return next;
+    });
+  };
+
+  const handleClearDrawings = () => {
+    setDrawings([]);
+    setDrawnLevels([]);
+    setSelectedDrawingId(null);
+    saveDrawings(selectedSymbol, []);
+  };
 
   useEffect(() => {
     setReplayIndex(null);
@@ -273,7 +353,7 @@ export const TradingChartTab: React.FC<Props> = ({
     try {
       localStorage.setItem(
         `usyfx_layout_${selectedSymbol}`,
-        JSON.stringify({ chartType, indicators, drawnLevels, timeframe }),
+        JSON.stringify({ chartType, indicators, drawnLevels, drawings, timeframe }),
       );
     } catch {
       // ignore storage errors
@@ -286,22 +366,24 @@ export const TradingChartTab: React.FC<Props> = ({
       if (!raw) {
         setFeedback({
           type: 'err',
-          text:
-            lang === 'ha'
-              ? `Babu layout da aka adana don ${selectedSymbol}.`
-              : `No saved layout found for ${selectedSymbol}.`,
+          text: `No saved layout found for ${selectedSymbol}.`,
         });
         return;
       }
       const saved = JSON.parse(raw) as {
         chartType?: ChartTypeMode;
-        indicators?: IndicatorConfig;
+        indicators?: Partial<IndicatorConfig>;
         drawnLevels?: number[];
+        drawings?: ChartDrawing[];
         timeframe?: string;
       };
       if (saved.chartType) setChartType(saved.chartType);
-      if (saved.indicators) setIndicators(saved.indicators);
+      if (saved.indicators) setIndicators({ ...DEFAULT_INDICATORS, ...saved.indicators });
       if (Array.isArray(saved.drawnLevels)) setDrawnLevels(saved.drawnLevels);
+      if (Array.isArray(saved.drawings)) {
+        setDrawings(saved.drawings);
+        saveDrawings(selectedSymbol, saved.drawings);
+      }
       if (saved.timeframe && TIMEFRAMES.includes(saved.timeframe)) {
         onSelectTimeframe(saved.timeframe);
       }
@@ -313,9 +395,12 @@ export const TradingChartTab: React.FC<Props> = ({
 
   const handleNewLayout = () => {
     setDrawnLevels([]);
+    setDrawings([]);
+    saveDrawings(selectedSymbol, []);
+    setActiveTool('cursor');
     setCompareSymbol(null);
     setChartType('candles');
-    setIndicators({ ema20: false, ema50: false, sma20: false, bb: false, showGrid: true });
+    setIndicators({ ...DEFAULT_INDICATORS });
     setReplayIndex(null);
     setReplayPlaying(false);
   };
@@ -348,6 +433,7 @@ export const TradingChartTab: React.FC<Props> = ({
     side: 'BUY' | 'SELL',
     modeOverride?: 'MARKET' | 'LIMIT' | 'STOP',
   ) => {
+    setShowBottomBar(true);
     if (!isSignedIn) {
       onSignIn();
       return;
@@ -416,8 +502,8 @@ export const TradingChartTab: React.FC<Props> = ({
     <div
       className={
         isExpanded
-          ? 'fixed inset-0 z-50 h-[100dvh] w-full flex flex-col bg-black overflow-hidden'
-          : 'flex-1 min-h-0 flex flex-col w-full bg-black overflow-hidden'
+          ? 'fixed inset-0 z-50 h-[100dvh] w-full max-w-full min-w-0 flex flex-col bg-black overflow-hidden'
+          : 'flex-1 min-h-0 w-full max-w-full min-w-0 flex flex-col bg-black overflow-hidden'
       }
     >
       {/* Compact Top Instrument + Demo Equity + Expand Bar */}
@@ -655,8 +741,8 @@ export const TradingChartTab: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Full-Bleed Chart Viewport — Edge-to-edge width & maximum height for technical analysis */}
-      <div className="relative flex-1 min-h-[220px] w-full bg-black overflow-hidden">
+      {/* Full-Bleed TradingView-Style Chart Viewport */}
+      <div className="relative flex-1 min-h-[220px] w-full max-w-full bg-[#0A0D12] overflow-hidden">
         <CandleChart
           candles={displayedCandles}
           livePrice={displayedPrice}
@@ -671,6 +757,17 @@ export const TradingChartTab: React.FC<Props> = ({
           openTrades={account?.openTrades || []}
           pendingOrders={account?.pendingOrders || []}
           drawnLevels={drawnLevels}
+          drawings={drawings}
+          activeTool={activeTool}
+          drawingColor={drawingColor}
+          selectedDrawingId={selectedDrawingId}
+          onSelectDrawing={setSelectedDrawingId}
+          onAddDrawing={handleAddDrawing}
+          onRequestTextNote={(pt) => {
+            setPendingTextPoint(pt);
+            setTextNoteInput('');
+          }}
+          onHoverOhlc={setHoverOhlc}
           alerts={alerts}
           showTvTools={showTvTools}
           showEma={indicators.ema20 || indicators.ema50}
@@ -685,6 +782,158 @@ export const TradingChartTab: React.FC<Props> = ({
           }
         />
 
+        {/* TradingView-Style Left Vertical Drawing Toolbar */}
+        {chartMode === 'native' && showDrawingRail && (
+          <TradingLeftToolbar
+            activeTool={activeTool}
+            onSelectTool={(tool) => {
+              setActiveTool(tool);
+              setDrawMode(false);
+            }}
+            color={drawingColor}
+            onCycleColor={() => {
+              const idx = DRAWING_COLORS.indexOf(drawingColor);
+              setDrawingColor(DRAWING_COLORS[(idx + 1) % DRAWING_COLORS.length]);
+            }}
+            drawingCount={drawings.length}
+            onUndo={handleUndoDrawing}
+            onClearAll={handleClearDrawings}
+            onClose={() => {
+              setShowDrawingRail(false);
+              setActiveTool('cursor');
+            }}
+          />
+        )}
+
+        {/* TradingView-Style Top-Left Live OHLC Legend + Quick Draw / fx Indicators Chips */}
+        {chartMode === 'native' && (() => {
+          const dec = activeQuote?.decimals ?? 5;
+          const lastBar = displayedCandles[displayedCandles.length - 1];
+          const ohlc =
+            hoverOhlc ||
+            (lastBar
+              ? {
+                  open: lastBar.open,
+                  high: lastBar.high,
+                  low: lastBar.low,
+                  close: displayedPrice ?? lastBar.close,
+                  changePct: lastBar.open > 0 ? (((displayedPrice ?? lastBar.close) - lastBar.open) / lastBar.open) * 100 : 0,
+                }
+              : null);
+          const upBar = ohlc ? ohlc.close >= ohlc.open : true;
+
+          const activeIndChips: Array<{ key: keyof IndicatorConfig; label: string; color: string; val?: string | number | null }> = [];
+          if (indicators.ema20) activeIndChips.push({ key: 'ema20', label: 'EMA 20', color: '#F59E0B', val: analysis.ema20 });
+          if (indicators.ema50) activeIndChips.push({ key: 'ema50', label: 'EMA 50', color: '#38BDF8', val: analysis.ema50 });
+          if (indicators.ema200) activeIndChips.push({ key: 'ema200', label: 'EMA 200', color: '#EC4899', val: analysis.ema200 });
+          if (indicators.sma20) activeIndChips.push({ key: 'sma20', label: 'SMA 20', color: '#A855F7', val: analysis.sma20 });
+          if (indicators.sma50) activeIndChips.push({ key: 'sma50', label: 'SMA 50', color: '#14B8A6', val: analysis.sma50 });
+          if (indicators.bb) activeIndChips.push({ key: 'bb', label: 'BB(20,2)', color: '#2962FF', val: analysis.bbUpper });
+          if (indicators.vwap) activeIndChips.push({ key: 'vwap', label: 'VWAP', color: '#FB923C', val: analysis.vwap });
+          if (indicators.volume) activeIndChips.push({ key: 'volume', label: 'Vol', color: '#10B981' });
+          if (indicators.rsi) activeIndChips.push({ key: 'rsi', label: 'RSI(14)', color: '#A855F7', val: analysis.rsi });
+          if (indicators.macd) activeIndChips.push({ key: 'macd', label: 'MACD', color: '#2962FF', val: analysis.macd });
+
+          return (
+            <div
+              className={`pointer-events-none absolute top-1.5 z-20 flex flex-col gap-1 max-w-[calc(100%-70px)] ${
+                showDrawingRail ? 'left-[44px]' : 'left-1.5'
+              }`}
+            >
+              {/* Quick Control Row: Draw Tools Toggle + fx Indicators */}
+              <div className="pointer-events-auto flex items-center gap-1 flex-wrap">
+                {!showDrawingRail && (
+                  <button
+                    type="button"
+                    onClick={() => setShowDrawingRail(true)}
+                    title="Open Drawing Tools"
+                    className={`h-6 px-2 rounded-md border backdrop-blur-sm flex items-center gap-1 text-[10px] font-bold transition shadow ${
+                      activeTool !== 'cursor' || drawings.length > 0
+                        ? 'bg-[#2962FF]/25 border-[#2962FF]/70 text-blue-200'
+                        : 'bg-[#131722]/85 border-zinc-700/80 text-zinc-200 hover:border-zinc-500'
+                    }`}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span>Draw{drawings.length > 0 ? ` (${drawings.length})` : ''}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnalysisInitialPanel('indicators');
+                    setShowAnalysisSheet(true);
+                  }}
+                  title="Indicators (EMA, SMA, BB, VWAP, RSI, MACD, Volume)"
+                  className={`h-6 px-2 rounded-md border backdrop-blur-sm flex items-center gap-1 text-[10px] font-bold transition shadow ${
+                    activeIndChips.length > 0
+                      ? 'bg-[#2962FF]/25 border-[#2962FF]/70 text-blue-200'
+                      : 'bg-[#131722]/85 border-zinc-700/80 text-zinc-200 hover:border-zinc-500'
+                  }`}
+                >
+                  <span className="italic font-serif text-[11px] leading-none">fx</span>
+                  <span>Indicators{activeIndChips.length > 0 ? ` (${activeIndChips.length})` : ''}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAnalysisInitialPanel('home');
+                    setShowAnalysisSheet(true);
+                  }}
+                  title="Chart Hub & Object Tree"
+                  className="h-6 px-1.5 rounded-md border border-zinc-700/80 bg-[#131722]/85 backdrop-blur-sm flex items-center text-[10px] font-bold text-amber-300 hover:border-zinc-500 transition shadow"
+                >
+                  <Activity className="w-3 h-3" />
+                </button>
+              </div>
+
+              {/* Compact TradingView OHLC Bar */}
+              {ohlc && (
+                <div className="flex items-center gap-1.5 flex-wrap text-[9.5px] font-mono tabular-nums text-zinc-400 bg-[#0A0D12]/65 px-1.5 py-0.5 rounded w-fit">
+                  <span className="text-zinc-200 font-bold">
+                    {selectedSymbol} · {timeframe}
+                  </span>
+                  <span>
+                    O<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.open.toFixed(dec)}</span>
+                  </span>
+                  <span>
+                    H<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.high.toFixed(dec)}</span>
+                  </span>
+                  <span>
+                    L<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.low.toFixed(dec)}</span>
+                  </span>
+                  <span>
+                    C<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.close.toFixed(dec)}</span>
+                  </span>
+                </div>
+              )}
+
+              {/* Active Indicator Legend Chips (tap × to remove) */}
+              {activeIndChips.length > 0 && (
+                <div className="pointer-events-auto flex items-center gap-1 flex-wrap">
+                  {activeIndChips.map((chip) => (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      onClick={() => setIndicators((prev) => ({ ...prev, [chip.key]: false }))}
+                      className="inline-flex items-center gap-1 rounded bg-[#131722]/85 border border-zinc-800 px-1.5 py-0.5 text-[9.5px] font-mono text-zinc-200 hover:border-[#F23645]/60 transition"
+                      title={`Remove ${chip.label}`}
+                    >
+                      <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: chip.color }} />
+                      <span>{chip.label}</span>
+                      {chip.val !== undefined && chip.val !== null && (
+                        <span style={{ color: chip.color }}>{chip.val}</span>
+                      )}
+                      <X className="w-2.5 h-2.5 text-zinc-500" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {chartMode === 'tradingview' && (openForPair.length > 0 || pendingForPair.length > 0) && (
           <button
             type="button"
@@ -692,16 +941,12 @@ export const TradingChartTab: React.FC<Props> = ({
             className="absolute top-2 left-2 z-20 rounded-lg bg-[#141518]/90 border border-[#089981]/50 backdrop-blur px-2.5 py-1 flex items-center gap-1.5 text-[10px] font-semibold text-white hover:border-[#089981] shadow"
           >
             <CandlestickChart className="w-3.5 h-3.5 text-[#089981]" />
-            <span>
-              {lang === 'ha'
-                ? 'Nuna layin Entry / SL / TP (MT5)'
-                : 'Show Entry / SL / TP Lines (MT5)'}
-            </span>
+            <span>Show Entry / SL / TP Lines (MT5)</span>
           </button>
         )}
 
         {compareQuote && (
-          <div className="absolute top-2 right-2 z-20 rounded-lg bg-[#141518]/90 border border-zinc-700/80 backdrop-blur px-2 py-1 flex items-center gap-1.5 text-[10px] font-mono tabular-nums shadow">
+          <div className="absolute top-2 right-14 z-20 rounded-lg bg-[#141518]/90 border border-zinc-700/80 backdrop-blur px-2 py-1 flex items-center gap-1.5 text-[10px] font-mono tabular-nums shadow">
             <span className="text-zinc-300 font-bold">vs {compareQuote.symbol}</span>
             <span className="text-white">{compareQuote.price.toFixed(compareQuote.decimals)}</span>
             <span className={compareQuote.changePct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'}>
@@ -719,9 +964,25 @@ export const TradingChartTab: React.FC<Props> = ({
           </div>
         )}
 
+        {activeTool !== 'cursor' && chartMode === 'native' && (
+          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-20 rounded-full bg-[#2962FF] text-white px-3 py-1 flex items-center gap-2 text-[11px] font-semibold shadow-lg whitespace-nowrap">
+            <span>
+              {TOOL_META[activeTool].label}: {TOOL_META[activeTool].hint}
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTool('cursor')}
+              className="rounded-full bg-white/20 p-0.5 hover:bg-white/30"
+              aria-label="Cancel drawing tool"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+
         {drawMode && (
-          <div className="absolute top-2 left-1/2 -translate-x-1/2 z-20 rounded-lg bg-purple-600/95 text-white px-3 py-1 text-xs font-medium shadow-lg whitespace-nowrap">
-            {lang === 'ha' ? 'Danna kan jadawali don sanya layin S/R' : 'Tap chart to place S/R line'}
+          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 z-20 rounded-full bg-purple-600/95 text-white px-3 py-1 text-[11px] font-semibold shadow-lg whitespace-nowrap">
+            Tap chart to place S/R line
           </div>
         )}
 
@@ -778,119 +1039,137 @@ export const TradingChartTab: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Slim Bottom Analysis Toolbar: Timeframes + Chart Mode + Drawing Tools */}
-      <div className="shrink-0 px-1.5 py-1 border-t border-zinc-900 bg-[#07090D] flex items-center justify-between gap-1 overflow-x-auto no-scrollbar">
-        <div className="flex items-center gap-0 shrink-0">
-          {TIMEFRAMES.map((tf) => (
-            <button
-              key={tf}
-              type="button"
-              onClick={() => onSelectTimeframe(tf)}
-              className={`min-h-[30px] px-1.5 rounded-md text-[11px] font-mono transition ${
-                timeframe === tf
-                  ? 'bg-zinc-800 text-white font-bold'
-                  : 'text-zinc-400 hover:text-zinc-200'
-              }`}
-            >
-              {tf}
-            </button>
-          ))}
-        </div>
+      {/* Bottom Analysis Toolbar: Revealed only after tapping BUY or SELL */}
+      {showBottomBar && (
+        <div className="shrink-0 w-full max-w-full min-w-0 px-1.5 py-1 border-t border-zinc-900 bg-[#07090D] flex items-center justify-between gap-1 overflow-x-auto no-scrollbar">
+          <div className="flex items-center gap-0 shrink-0">
+            {TIMEFRAMES.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                onClick={() => onSelectTimeframe(tf)}
+                className={`min-h-[30px] px-1.5 rounded-md text-[11px] font-mono transition ${
+                  timeframe === tf
+                    ? 'bg-zinc-800 text-white font-bold'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                {tf}
+              </button>
+            ))}
+          </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={() => setChartMode((m) => (m === 'tradingview' ? 'native' : 'tradingview'))}
-            title={chartMode === 'tradingview' ? t.chartModeNative : t.chartModeTV}
-            className={`min-h-[30px] px-1.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border transition whitespace-nowrap ${
-              chartMode === 'tradingview'
-                ? 'bg-[#089981]/15 border-[#089981]/50 text-[#089981]'
-                : 'bg-zinc-900 border-zinc-700 text-zinc-200'
-            }`}
-          >
-            {chartMode === 'tradingview' ? (
-              <>
-                <Layers className="w-3.5 h-3.5" />
-                <span>TV</span>
-              </>
-            ) : (
-              <>
-                <CandlestickChart className="w-3.5 h-3.5" />
-                <span>MT5</span>
-              </>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowAnalysisSheet(true)}
-            title={lang === 'ha' ? 'Nazari & Kayan Aiki' : 'Analysis Hub'}
-            className="min-h-[30px] px-1.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border border-zinc-800 bg-zinc-900 text-amber-300 hover:text-white transition whitespace-nowrap"
-          >
-            <Activity className="w-3.5 h-3.5" />
-            <span>{lang === 'ha' ? 'Nazari' : 'Analysis'}</span>
-          </button>
-
-          {chartMode === 'tradingview' ? (
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
-              onClick={() => setShowTvTools((v) => !v)}
-              title={lang === 'ha' ? 'Kayan Zana Analysis' : 'Drawing Tools'}
+              onClick={() => setChartMode((m) => (m === 'tradingview' ? 'native' : 'tradingview'))}
+              title={chartMode === 'tradingview' ? t.chartModeNative : t.chartModeTV}
               className={`min-h-[30px] px-1.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border transition whitespace-nowrap ${
-                showTvTools
-                  ? 'bg-purple-500/20 border-purple-500/50 text-purple-300'
-                  : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                chartMode === 'tradingview'
+                  ? 'bg-[#089981]/15 border-[#089981]/50 text-[#089981]'
+                  : 'bg-zinc-900 border-zinc-700 text-zinc-200'
               }`}
             >
-              <Pencil className="w-3.5 h-3.5" />
-              <span>{lang === 'ha' ? 'Zana' : 'Tools'}</span>
+              {chartMode === 'tradingview' ? (
+                <>
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>TV</span>
+                </>
+              ) : (
+                <>
+                  <CandlestickChart className="w-3.5 h-3.5" />
+                  <span>MT5</span>
+                </>
+              )}
             </button>
-          ) : (
-            <>
+
+            <button
+              type="button"
+              onClick={() => {
+                setAnalysisInitialPanel('home');
+                setShowAnalysisSheet(true);
+              }}
+              title="Analysis Hub"
+              className="min-h-[30px] px-1.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border border-zinc-800 bg-zinc-900 text-amber-300 hover:text-white transition whitespace-nowrap"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              <span>Analysis</span>
+            </button>
+
+            {chartMode === 'tradingview' ? (
               <button
                 type="button"
-                onClick={() => setDrawMode((d) => !d)}
-                title={t.addLevel}
+                onClick={() => setShowTvTools((v) => !v)}
+                title="Drawing Tools"
                 className={`min-h-[30px] px-1.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border transition whitespace-nowrap ${
-                  drawMode
-                    ? 'bg-purple-500 border-purple-400 text-white'
-                    : 'bg-zinc-900 border-zinc-800 text-teal-400'
+                  showTvTools
+                    ? 'bg-purple-500/20 border-purple-500/50 text-purple-300'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
                 }`}
               >
                 <Pencil className="w-3.5 h-3.5" />
-                <span>S/R</span>
+                <span>Tools</span>
               </button>
-              {drawnLevels.length > 0 && (
+            ) : (
+              <>
                 <button
                   type="button"
-                  onClick={() => setDrawnLevels([])}
-                  title={t.clearLevels}
-                  className="min-h-[30px] px-2 rounded-md text-xs text-purple-300 bg-purple-500/15 flex items-center gap-1"
+                  onClick={() => setDrawMode((d) => !d)}
+                  title={t.addLevel}
+                  className={`min-h-[30px] px-1.5 rounded-md text-[11px] font-semibold flex items-center gap-1 border transition whitespace-nowrap ${
+                    drawMode
+                      ? 'bg-purple-500 border-purple-400 text-white'
+                      : 'bg-zinc-900 border-zinc-800 text-teal-400'
+                  }`}
                 >
-                  <Eraser className="w-3.5 h-3.5" />
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>S/R</span>
                 </button>
-              )}
-            </>
-          )}
+                {drawnLevels.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setDrawnLevels([])}
+                    title={t.clearLevels}
+                    className="min-h-[30px] px-2 rounded-md text-xs text-purple-300 bg-purple-500/15 flex items-center gap-1"
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </>
+            )}
 
-          <button
-            type="button"
-            onClick={() => setIsExpanded((v) => !v)}
-            title={isExpanded ? (lang === 'ha' ? 'Mayar da kankanta' : 'Exit Full View') : lang === 'ha' ? 'Bude Jadawali Sosai' : 'Expand Chart'}
-            aria-label={isExpanded ? 'Exit Full View' : 'Expand Chart'}
-            className="min-h-[30px] min-w-[30px] px-2 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-200 hover:text-white hover:border-zinc-700 transition shrink-0"
-          >
-            {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </button>
+            <button
+              type="button"
+              onClick={() => setIsExpanded((v) => !v)}
+              title={isExpanded ? 'Exit Full View' : 'Expand Chart'}
+              aria-label={isExpanded ? 'Exit Full View' : 'Expand Chart'}
+              className="min-h-[30px] min-w-[30px] px-1.5 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-200 hover:text-white hover:border-zinc-700 transition shrink-0"
+            >
+              {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowBottomBar(false);
+                setIsExpanded(false);
+              }}
+              title="Hide Toolbar"
+              aria-label="Hide Toolbar"
+              className="min-h-[30px] min-w-[28px] px-1 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-400 hover:text-white hover:border-zinc-700 transition shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Slim Legal Disclaimer Line */}
-      <div className="shrink-0 px-2.5 py-0.5 bg-black border-t border-zinc-900/80 flex items-center justify-between text-[10px] text-zinc-500">
-        <span className="font-mono tabular-nums whitespace-nowrap">
+      <div className="shrink-0 w-full max-w-full min-w-0 overflow-hidden px-2.5 py-0.5 bg-black border-t border-zinc-900/80 flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+        <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
           {t.spread}: {activeQuote?.spreadPips ?? 0.2} · {countdown}
         </span>
-        <span className="truncate ml-2 text-right">{DISCLAIMER_TEXT[lang]}</span>
+        <span className="truncate text-right min-w-0">{DISCLAIMER_TEXT[lang]}</span>
       </div>
 
       {/* Symbol Picker Bottom Sheet */}
@@ -1197,10 +1476,69 @@ export const TradingChartTab: React.FC<Props> = ({
         </div>
       )}
 
+      {/* TradingView-Style Text Note Annotation Modal */}
+      {pendingTextPoint && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="w-full max-w-xs rounded-2xl border border-zinc-800 bg-[#131722] p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-white">Add Chart Note</h3>
+              <button
+                type="button"
+                onClick={() => setPendingTextPoint(null)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[11px] font-mono text-zinc-400">
+              @ {pendingTextPoint.price.toFixed(activeQuote?.decimals ?? 5)}
+            </p>
+            <input
+              type="text"
+              autoFocus
+              maxLength={40}
+              placeholder="e.g. Order Block, BOS, Demand..."
+              value={textNoteInput}
+              onChange={(e) => setTextNoteInput(e.target.value)}
+              className="w-full min-h-[40px] rounded-xl border border-zinc-700 bg-black px-3 text-xs text-white"
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingTextPoint(null)}
+                className="flex-1 min-h-[38px] rounded-xl bg-zinc-800 text-xs font-semibold text-zinc-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const text = textNoteInput.trim() || 'Note';
+                  handleAddDrawing({
+                    id: createDrawingId(),
+                    tool: 'text',
+                    points: [pendingTextPoint],
+                    color: drawingColor,
+                    text,
+                  });
+                  setPendingTextPoint(null);
+                  setTextNoteInput('');
+                }}
+                className="flex-1 min-h-[38px] rounded-xl bg-[#2962FF] text-xs font-bold text-white"
+              >
+                Pin Note
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* TradingView-Style Analysis Hub Bottom Sheet */}
       {showAnalysisSheet && (
         <AnalysisHubSheet
+          key={analysisInitialPanel}
           lang={lang}
+          initialPanel={analysisInitialPanel}
           symbol={selectedSymbol}
           timeframe={timeframe}
           quotes={quotes}
@@ -1214,6 +1552,9 @@ export const TradingChartTab: React.FC<Props> = ({
           onSetIndicators={setIndicators}
           drawnLevels={drawnLevels}
           onSetDrawnLevels={setDrawnLevels}
+          drawings={drawings}
+          onDeleteDrawing={handleDeleteDrawing}
+          onClearDrawings={handleClearDrawings}
           alerts={alerts}
           onAddAlert={(item) =>
             setAlerts((prev) => [
@@ -1232,7 +1573,7 @@ export const TradingChartTab: React.FC<Props> = ({
             setLotSize(lot);
             setFeedback({
               type: 'ok',
-              text: lang === 'ha' ? `An saita Lot: ${lot}` : `Applied lot size: ${lot}`,
+              text: `Applied lot size: ${lot}`,
             });
           }}
           onOpenCompete={onOpenCompete}

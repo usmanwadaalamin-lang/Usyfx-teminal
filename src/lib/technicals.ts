@@ -5,10 +5,24 @@ export interface IndicatorPoint {
   value: number;
 }
 
+export interface MACDPoint {
+  time: number;
+  macd: number;
+  signal: number;
+  histogram: number;
+}
+
+export interface VolumePoint {
+  time: number;
+  value: number;
+  color: string;
+}
+
 export interface MarketAnalysis {
   trend: 'BULLISH' | 'BEARISH' | 'RANGING';
   ema20: number | null;
   ema50: number | null;
+  ema200: number | null;
   rsi: number | null;
   rsiZone: 'OVERBOUGHT' | 'NEUTRAL' | 'OVERSOLD';
   atr: number | null;
@@ -17,8 +31,12 @@ export interface MarketAnalysis {
   suggestedSlPips: number;
   suggestedTpPips: number;
   sma20: number | null;
+  sma50: number | null;
   bbUpper: number | null;
   bbLower: number | null;
+  vwap: number | null;
+  macd: number | null;
+  macdSignal: number | null;
   gaugeScore: number; // -2 (Strong Sell) to +2 (Strong Buy)
   gaugeLabel: 'STRONG SELL' | 'SELL' | 'NEUTRAL' | 'BUY' | 'STRONG BUY';
 }
@@ -72,8 +90,9 @@ export function computeEMA(candles: CandlePoint[], period: number): IndicatorPoi
   return result;
 }
 
-export function computeRSI(candles: CandlePoint[], period = 14): number | null {
-  if (candles.length <= period) return null;
+export function computeRSISeries(candles: CandlePoint[], period = 14): IndicatorPoint[] {
+  if (candles.length <= period) return [];
+  const result: IndicatorPoint[] = [];
   let gainSum = 0;
   let lossSum = 0;
   for (let i = 1; i <= period; i++) {
@@ -83,16 +102,106 @@ export function computeRSI(candles: CandlePoint[], period = 14): number | null {
   }
   let avgGain = gainSum / period;
   let avgLoss = lossSum / period;
+  const firstRsi = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  result.push({ time: candles[period].time, value: Number(firstRsi.toFixed(2)) });
   for (let i = period + 1; i < candles.length; i++) {
     const delta = candles[i].close - candles[i - 1].close;
     const gain = delta > 0 ? delta : 0;
     const loss = delta < 0 ? -delta : 0;
     avgGain = (avgGain * (period - 1) + gain) / period;
     avgLoss = (avgLoss * (period - 1) + loss) / period;
+    const rsi = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    result.push({ time: candles[i].time, value: Number(rsi.toFixed(2)) });
   }
-  if (avgLoss === 0) return 100;
-  const rs = avgGain / avgLoss;
-  return Number((100 - 100 / (1 + rs)).toFixed(1));
+  return result;
+}
+
+export function computeRSI(candles: CandlePoint[], period = 14): number | null {
+  const series = computeRSISeries(candles, period);
+  if (series.length === 0) return null;
+  return Number(series[series.length - 1].value.toFixed(1));
+}
+
+export function computeMACDSeries(
+  candles: CandlePoint[],
+  fast = 12,
+  slow = 26,
+  signalPeriod = 9,
+): MACDPoint[] {
+  if (candles.length < slow + signalPeriod) return [];
+  const fastEma = computeEMA(candles, fast);
+  const slowEma = computeEMA(candles, slow);
+  const fastMap = new Map<number, number>();
+  for (const p of fastEma) fastMap.set(p.time, p.value);
+
+  const macdRaw: IndicatorPoint[] = [];
+  for (const sp of slowEma) {
+    const fp = fastMap.get(sp.time);
+    if (fp === undefined) continue;
+    macdRaw.push({ time: sp.time, value: fp - sp.value });
+  }
+  if (macdRaw.length < signalPeriod) return [];
+
+  const k = 2 / (signalPeriod + 1);
+  let sum = 0;
+  for (let i = 0; i < signalPeriod; i++) sum += macdRaw[i].value;
+  let sig = sum / signalPeriod;
+  const out: MACDPoint[] = [
+    {
+      time: macdRaw[signalPeriod - 1].time,
+      macd: macdRaw[signalPeriod - 1].value,
+      signal: sig,
+      histogram: macdRaw[signalPeriod - 1].value - sig,
+    },
+  ];
+  for (let i = signalPeriod; i < macdRaw.length; i++) {
+    const m = macdRaw[i].value;
+    sig = m * k + sig * (1 - k);
+    out.push({
+      time: macdRaw[i].time,
+      macd: m,
+      signal: sig,
+      histogram: m - sig,
+    });
+  }
+  return out;
+}
+
+export function computeVWAP(candles: CandlePoint[]): IndicatorPoint[] {
+  if (candles.length === 0) return [];
+  const out: IndicatorPoint[] = [];
+  let currentDay = '';
+  let cumPV = 0;
+  let cumV = 0;
+  for (const c of candles) {
+    const d = new Date(c.time * 1000).toISOString().slice(0, 10);
+    if (d !== currentDay) {
+      currentDay = d;
+      cumPV = 0;
+      cumV = 0;
+    }
+    const typical = (c.high + c.low + c.close) / 3;
+    const range = Math.max(c.high - c.low, Math.abs(c.close) * 0.00001);
+    cumPV += typical * range;
+    cumV += range;
+    out.push({ time: c.time, value: cumV > 0 ? cumPV / cumV : typical });
+  }
+  return out;
+}
+
+export function computeTickVolume(candles: CandlePoint[]): VolumePoint[] {
+  if (candles.length === 0) return [];
+  const ranges = candles.map((c) => Math.max(c.high - c.low, Math.abs(c.close - c.open) * 1.1));
+  const avg = ranges.reduce((s, r) => s + r, 0) / ranges.length || 1;
+  return candles.map((c, idx) => {
+    const up = c.close >= c.open;
+    const norm = Math.max(8, Math.round((ranges[idx] / avg) * 100));
+    return {
+      time: c.time,
+      value: norm,
+      color: up ? 'rgba(8, 153, 129, 0.38)' : 'rgba(242, 54, 69, 0.38)',
+    };
+  });
 }
 
 export function computeATR(candles: CandlePoint[], period = 14): number | null {
@@ -175,14 +284,24 @@ export function analyzeMarketStructure(
   const sorted = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
   const ema20Arr = computeEMA(sorted, 20);
   const ema50Arr = computeEMA(sorted, 50);
+  const ema200Arr = computeEMA(sorted, 200);
   const sma20Arr = computeSMA(sorted, 20);
+  const sma50Arr = computeSMA(sorted, 50);
   const bbArr = computeBollingerBands(sorted, 20, 2);
+  const vwapArr = computeVWAP(sorted);
+  const macdArr = computeMACDSeries(sorted);
 
   const ema20 = ema20Arr.length > 0 ? Number(ema20Arr[ema20Arr.length - 1].value.toFixed(decimals)) : null;
   const ema50 = ema50Arr.length > 0 ? Number(ema50Arr[ema50Arr.length - 1].value.toFixed(decimals)) : null;
+  const ema200 = ema200Arr.length > 0 ? Number(ema200Arr[ema200Arr.length - 1].value.toFixed(decimals)) : null;
   const sma20 = sma20Arr.length > 0 ? Number(sma20Arr[sma20Arr.length - 1].value.toFixed(decimals)) : null;
+  const sma50 = sma50Arr.length > 0 ? Number(sma50Arr[sma50Arr.length - 1].value.toFixed(decimals)) : null;
   const bbUpper = bbArr.length > 0 ? Number(bbArr[bbArr.length - 1].upper.toFixed(decimals)) : null;
   const bbLower = bbArr.length > 0 ? Number(bbArr[bbArr.length - 1].lower.toFixed(decimals)) : null;
+  const vwap = vwapArr.length > 0 ? Number(vwapArr[vwapArr.length - 1].value.toFixed(decimals)) : null;
+  const lastMacd = macdArr.length > 0 ? macdArr[macdArr.length - 1] : null;
+  const macd = lastMacd ? Number(lastMacd.macd.toFixed(decimals + 1)) : null;
+  const macdSignal = lastMacd ? Number(lastMacd.signal.toFixed(decimals + 1)) : null;
 
   const rsi = computeRSI(sorted, 14);
   const atrRaw = computeATR(sorted, 14);
@@ -223,11 +342,12 @@ export function analyzeMarketStructure(
   if (lastClose !== null && ema50 !== null) rawScore += lastClose > ema50 ? 1 : -1;
   if (lastClose !== null && sma20 !== null) rawScore += lastClose > sma20 ? 1 : -1;
   if (ema20 !== null && ema50 !== null) rawScore += ema20 > ema50 ? 1 : -1;
+  if (lastMacd) rawScore += lastMacd.histogram >= 0 ? 1 : -1;
   if (rsi !== null) {
     if (rsi > 55) rawScore += 1;
     else if (rsi < 45) rawScore -= 1;
   }
-  const gaugeScore = Math.max(-2, Math.min(2, Math.round((rawScore / 5) * 2)));
+  const gaugeScore = Math.max(-2, Math.min(2, Math.round((rawScore / 6) * 2)));
   const gaugeLabel: MarketAnalysis['gaugeLabel'] =
     gaugeScore >= 2
       ? 'STRONG BUY'
@@ -247,6 +367,7 @@ export function analyzeMarketStructure(
     trend,
     ema20,
     ema50,
+    ema200,
     rsi,
     rsiZone,
     atr,
@@ -255,8 +376,12 @@ export function analyzeMarketStructure(
     suggestedSlPips,
     suggestedTpPips,
     sma20,
+    sma50,
     bbUpper,
     bbLower,
+    vwap,
+    macd,
+    macdSignal,
     gaugeScore,
     gaugeLabel,
   };

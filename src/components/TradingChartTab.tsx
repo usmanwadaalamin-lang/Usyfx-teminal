@@ -18,25 +18,25 @@ import {
 } from 'lucide-react';
 import { DISCLAIMER_TEXT, Lang, UI_COPY } from '../lib/i18n';
 import {
-  ChartDrawing,
+  type ChartDrawing,
   createDrawingId,
   DRAWING_COLORS,
-  DrawingPoint,
-  DrawingToolType,
+  type DrawingPoint,
+  type DrawingToolType,
   loadDrawings,
   saveDrawings,
   TOOL_META,
 } from '../lib/drawings';
 import { analyzeMarketStructure } from '../lib/technicals';
-import { AccountSummary, CandlePoint, DemoTradeItem, MarketQuote } from '../types';
-import { AnalysisHubSheet, HubPanel } from './AnalysisHubSheet';
+import { type AccountSummary, type CandlePoint, type DemoTradeItem, type MarketQuote } from '../types';
+import { AnalysisHubSheet, type HubPanel } from './AnalysisHubSheet';
 import {
   CandleChart,
-  ChartTypeMode,
+  type ChartTypeMode,
   DEFAULT_INDICATORS,
-  HoverOhlcInfo,
-  IndicatorConfig,
-  PriceAlertItem,
+  type HoverOhlcInfo,
+  type IndicatorConfig,
+  type PriceAlertItem,
 } from './CandleChart';
 import { TradingLeftToolbar } from './TradingLeftToolbar';
 
@@ -560,62 +560,7 @@ export const TradingChartTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Compact Top One-Click SELL / Lot / BUY Bar — Positioned cleanly at top so chart remains wide & tall */}
-      <div className="shrink-0 px-2.5 py-1 border-b border-zinc-900 bg-[#07090D]">
-        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 max-w-xl mx-auto">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleOrder('SELL', 'MARKET')}
-            className="h-9 rounded-lg bg-[#F23645] text-white font-bold text-xs flex items-center justify-between px-2.5 hover:opacity-95 active:scale-[0.99] transition disabled:opacity-50 whitespace-nowrap"
-          >
-            <span>{t.sell}</span>
-            <span className="font-mono tabular-nums">
-              {activeQuote ? activeQuote.bid.toFixed(activeQuote.decimals) : '--'}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (!targetPrice && activeQuote) {
-                setTargetPrice(activeQuote.price.toFixed(activeQuote.decimals));
-              }
-              setShowOrderSheet((v) => !v);
-            }}
-            title={`${t.lotSize} / SL / TP / Limit`}
-            className="h-9 px-2.5 rounded-lg bg-zinc-900 border border-zinc-700 text-[11px] font-mono font-semibold text-white flex items-center gap-1 hover:border-zinc-500 transition whitespace-nowrap shrink-0"
-          >
-            <SlidersHorizontal className="w-3 h-3 text-zinc-400" />
-            <span>{lotSize}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleOrder('BUY', 'MARKET')}
-            className="h-9 rounded-lg bg-[#089981] text-white font-bold text-xs flex items-center justify-between px-2.5 hover:opacity-95 active:scale-[0.99] transition disabled:opacity-50 whitespace-nowrap"
-          >
-            <span>{t.buy}</span>
-            <span className="font-mono tabular-nums">
-              {activeQuote ? activeQuote.ask.toFixed(activeQuote.decimals) : '--'}
-            </span>
-          </button>
-        </div>
-
-        {feedback && (
-          <p
-            onClick={() => setFeedback(null)}
-            className={`mt-1 text-[11px] text-center leading-snug cursor-pointer ${
-              feedback.type === 'ok' ? 'text-[#089981]' : 'text-amber-300'
-            }`}
-          >
-            {feedback.text}
-          </p>
-        )}
-      </div>
-
-      {/* Slim Live Profit/Loss & Pending Orders Strip whenever user has positions */}
+      {/* Live Profit/Loss & Pending Orders Strip whenever user has positions */}
       {(openForPair.length > 0 || pendingForPair.length > 0) && (
         <div className="shrink-0 max-h-20 overflow-y-auto px-2.5 py-1 bg-[#070B10] border-b border-zinc-900 space-y-1">
           {openForPair.map((tr) => {
@@ -712,7 +657,7 @@ export const TradingChartTab: React.FC<Props> = ({
                             : t.closeTrade
                         }
                       >
-                        {rem > 0 ? remLabel : t.closeTrade}
+                        {rem > 0 ? `${t.closeTrade} · ${remLabel}` : t.closeTrade}
                       </button>
                     );
                   })()}
@@ -1164,6 +1109,61 @@ export const TradingChartTab: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Always-Visible Bottom Thumb-Zone SELL / Lot / BUY Execution Bar */}
+      <div className="shrink-0 w-full max-w-full min-w-0 px-2 py-1.5 border-t border-zinc-900 bg-[#07090D]">
+        {feedback && (
+          <p
+            onClick={() => setFeedback(null)}
+            className={`mb-1 text-[11px] text-center leading-snug cursor-pointer ${
+              feedback.type === 'ok' ? 'text-[#089981]' : 'text-amber-300'
+            }`}
+          >
+            {feedback.text}
+          </p>
+        )}
+
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 max-w-xl mx-auto">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleOrder('SELL', 'MARKET')}
+            className="h-10 rounded-lg bg-[#F23645] text-white font-bold text-xs flex items-center justify-between px-2.5 hover:opacity-95 active:scale-[0.98] transition disabled:opacity-50 whitespace-nowrap shadow-sm"
+          >
+            <span>{t.sell}</span>
+            <span className="font-mono tabular-nums">
+              {activeQuote ? activeQuote.bid.toFixed(activeQuote.decimals) : '--'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!targetPrice && activeQuote) {
+                setTargetPrice(activeQuote.price.toFixed(activeQuote.decimals));
+              }
+              setShowOrderSheet((v) => !v);
+            }}
+            title={`${t.lotSize} / SL / TP / Limit`}
+            className="h-10 px-2.5 rounded-lg bg-zinc-900 border border-zinc-700 text-[11px] font-mono font-semibold text-white flex items-center gap-1 hover:border-zinc-500 transition whitespace-nowrap shrink-0"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-400" />
+            <span>{lotSize}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleOrder('BUY', 'MARKET')}
+            className="h-10 rounded-lg bg-[#089981] text-white font-bold text-xs flex items-center justify-between px-2.5 hover:opacity-95 active:scale-[0.98] transition disabled:opacity-50 whitespace-nowrap shadow-sm"
+          >
+            <span>{t.buy}</span>
+            <span className="font-mono tabular-nums">
+              {activeQuote ? activeQuote.ask.toFixed(activeQuote.decimals) : '--'}
+            </span>
+          </button>
+        </div>
+      </div>
+
       {/* Slim Legal Disclaimer Line */}
       <div className="shrink-0 w-full max-w-full min-w-0 overflow-hidden px-2.5 py-0.5 bg-black border-t border-zinc-900/80 flex items-center justify-between gap-2 text-[10px] text-zinc-500">
         <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
@@ -1360,21 +1360,13 @@ export const TradingChartTab: React.FC<Props> = ({
               </div>
             </div>
 
-            {execMode === 'MARKET' ? (
-              <button
-                type="button"
-                onClick={() => setShowOrderSheet(false)}
-                className="w-full min-h-[42px] rounded-xl bg-zinc-800 text-sm font-semibold text-white hover:bg-zinc-700"
-              >
-                {lang === 'ha' ? 'Ajiye Parameters' : 'Apply Parameters'}
-              </button>
-            ) : (
+            <div className="space-y-2">
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   disabled={busy}
                   onClick={() => void handleOrder('SELL')}
-                  className="min-h-[42px] rounded-xl bg-[#F23645] text-xs font-bold text-white"
+                  className="min-h-[42px] rounded-xl bg-[#F23645] text-xs font-bold text-white hover:opacity-95 disabled:opacity-50"
                 >
                   SELL {execMode}
                 </button>
@@ -1382,12 +1374,21 @@ export const TradingChartTab: React.FC<Props> = ({
                   type="button"
                   disabled={busy}
                   onClick={() => void handleOrder('BUY')}
-                  className="min-h-[42px] rounded-xl bg-[#089981] text-xs font-bold text-white"
+                  className="min-h-[42px] rounded-xl bg-[#089981] text-xs font-bold text-white hover:opacity-95 disabled:opacity-50"
                 >
                   BUY {execMode}
                 </button>
               </div>
-            )}
+              {execMode === 'MARKET' && (
+                <button
+                  type="button"
+                  onClick={() => setShowOrderSheet(false)}
+                  className="w-full min-h-[38px] rounded-xl bg-zinc-800 text-xs font-semibold text-zinc-200 hover:bg-zinc-700"
+                >
+                  Save Lot & SL/TP Only
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

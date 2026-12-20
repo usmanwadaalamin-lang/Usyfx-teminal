@@ -14,7 +14,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { DRAWING_COLORS, DrawingToolType, TOOL_META } from '../lib/drawings';
+import { DRAWING_COLORS, type DrawingToolType, TOOL_META } from '../lib/drawings';
 
 interface Props {
   activeTool: DrawingToolType;

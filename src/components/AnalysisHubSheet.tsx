@@ -22,13 +22,13 @@ import {
   X,
 } from 'lucide-react';
 import { DISCLAIMER_TEXT, Lang } from '../lib/i18n';
-import { ChartDrawing, TOOL_META } from '../lib/drawings';
+import { type ChartDrawing, TOOL_META } from '../lib/drawings';
 import {
   analyzeMarketStructure,
   calculateRecommendedLotSize,
 } from '../lib/technicals';
-import { AccountSummary, CandlePoint, MarketQuote } from '../types';
-import { ChartTypeMode, DEFAULT_INDICATORS, IndicatorConfig, PriceAlertItem } from './CandleChart';
+import { type AccountSummary, type CandlePoint, type MarketQuote } from '../types';
+import { type ChartTypeMode, DEFAULT_INDICATORS, type IndicatorConfig, type PriceAlertItem } from './CandleChart';
 
 export type HubPanel =
   | 'home'

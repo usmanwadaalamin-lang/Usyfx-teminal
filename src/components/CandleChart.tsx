@@ -6,19 +6,20 @@ import {
   ColorType,
   createChart,
   HistogramSeries,
-  IChartApi,
-  IPriceLine,
-  ISeriesApi,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
   LineSeries,
   LineStyle,
-  Time,
-  UTCTimestamp,
+  type Logical,
+  type Time,
+  type UTCTimestamp,
 } from 'lightweight-charts';
 import {
-  ChartDrawing,
+  type ChartDrawing,
   createDrawingId,
-  DrawingPoint,
-  DrawingToolType,
+  type DrawingPoint,
+  type DrawingToolType,
   FIB_LEVELS,
 } from '../lib/drawings';
 import {
@@ -263,10 +264,10 @@ export const CandleChart: React.FC<Props> = ({
         const first = sorted[0];
         if (pt.time > last.time) {
           const offsetBars = (pt.time - last.time) / stepSec;
-          x = ts.logicalToCoordinate((sorted.length - 1 + offsetBars) as unknown as import('lightweight-charts').Logical);
+          x = ts.logicalToCoordinate((sorted.length - 1 + offsetBars) as unknown as Logical);
         } else if (pt.time < first.time) {
           const offsetBars = (pt.time - first.time) / stepSec;
-          x = ts.logicalToCoordinate(offsetBars as unknown as import('lightweight-charts').Logical);
+          x = ts.logicalToCoordinate(offsetBars as unknown as Logical);
         } else {
           // Binary search nearest candle
           let lo = 0;
@@ -276,7 +277,7 @@ export const CandleChart: React.FC<Props> = ({
             if (sorted[mid].time < pt.time) lo = mid + 1;
             else hi = mid;
           }
-          x = ts.logicalToCoordinate(lo as unknown as import('lightweight-charts').Logical);
+          x = ts.logicalToCoordinate(lo as unknown as Logical);
         }
       }
       if (x === null || !Number.isFinite(x)) return null;

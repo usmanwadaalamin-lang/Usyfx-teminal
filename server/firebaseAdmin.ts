@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
@@ -37,11 +38,90 @@ function stripOuterQuotes(value: string): string {
   return trimmed;
 }
 
-function normalizePrivateKey(raw: string): string {
-  return stripOuterQuotes(raw)
+function extractPemFromCandidate(input: string): string {
+  let s = input.replace(/^\uFEFF/, '').trim();
+  // Strip trailing JSON punctuation left over from partial copy/paste
+  s = s.replace(/,\s*$/, '').trim();
+  s = stripOuterQuotes(s).replace(/,\s*$/, '').trim();
+
+  // If user pasted `"private_key": "-----BEGIN..."` or full JSON into FIREBASE_PRIVATE_KEY
+  if (s.includes('"private_key"') || s.includes('"privateKey"')) {
+    const obj = tryParseJsonObject(s) || tryParseJsonObject(`{${s.replace(/,\s*$/, '')}}`);
+    const extracted =
+      obj && typeof obj.private_key === 'string'
+        ? obj.private_key
+        : obj && typeof obj.privateKey === 'string'
+          ? obj.privateKey
+          : '';
+    if (extracted) s = extracted;
+  }
+
+  // Convert escaped newlines / carriage returns / escaped quotes
+  s = s
+    .replace(/\\+"/g, '"')
+    .replace(/\\+r\\+n/g, '\n')
     .replace(/\\+n/g, '\n')
-    .replace(/\\+r/g, '')
-    .trim();
+    .replace(/\\+r/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  s = stripOuterQuotes(s).replace(/,\s*$/, '').trim();
+
+  // Handle base64-encoded PEM key (common on hosting dashboards)
+  if (!s.includes('BEGIN ') && /^[A-Za-z0-9+/=\s]+$/.test(s) && s.length > 100) {
+    try {
+      const decoded = Buffer.from(s.replace(/\s+/g, ''), 'base64').toString('utf-8').trim();
+      if (decoded.includes('BEGIN ')) {
+        s = decoded.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      }
+    } catch {
+      // ignore invalid base64
+    }
+  }
+
+  // Re-wrap flattened / space-separated PEM keys cleanly into 64-char base64 lines
+  const pemMatch = s.match(
+    /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----([\s\S]*?)-----END \1-----/,
+  );
+  if (pemMatch) {
+    const label = pemMatch[1];
+    const body = pemMatch[2].replace(/[^A-Za-z0-9+/=]/g, '');
+    const wrapped = body.match(/.{1,64}/g)?.join('\n') || body;
+    return `-----BEGIN ${label}-----\n${wrapped}\n-----END ${label}-----\n`;
+  }
+
+  return s;
+}
+
+function normalizePrivateKey(raw: string): string {
+  const normalized = extractPemFromCandidate(raw);
+  const hasBegin = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(normalized);
+  const hasEnd = /-----END [A-Z0-9 ]*PRIVATE KEY-----/.test(normalized);
+
+  if (!hasBegin && !hasEnd) {
+    throw new Error(
+      'Private key is missing BEGIN/END PRIVATE KEY headers. Paste the unmodified key from your service account JSON.',
+    );
+  }
+  if (!hasBegin) {
+    throw new Error('Private key is missing the BEGIN PRIVATE KEY header.');
+  }
+  if (!hasEnd) {
+    throw new Error(
+      'Private key appears truncated (missing END PRIVATE KEY footer). Paste the full key without cutting it off.',
+    );
+  }
+
+  // Validate PEM structure with OpenSSL before passing to firebase-admin cert()
+  try {
+    crypto.createPrivateKey({ key: normalized, format: 'pem' });
+  } catch {
+    throw new Error(
+      'Private key body is malformed or corrupted. Download a fresh service account JSON key from Firebase Console and update FIREBASE_SERVICE_ACCOUNT.',
+    );
+  }
+
+  return normalized;
 }
 
 function tryParseJsonObject(candidate: string): Record<string, unknown> | null {
@@ -202,7 +282,7 @@ function initFirebaseAdmin(): App | null {
     } catch (err) {
       const safeMsg = err instanceof Error ? err.message : 'Invalid FIREBASE_SERVICE_ACCOUNT format.';
       cachedInitError = safeMsg;
-      console.error(`[FirebaseAdmin] ${safeMsg} Falling back without crashing server.`);
+      console.warn(`[FirebaseAdmin] ${safeMsg} Falling back to local JSON ledger without crashing server.`);
     }
   }
 
@@ -231,7 +311,7 @@ function initFirebaseAdmin(): App | null {
     } catch (err) {
       const safeMsg = err instanceof Error ? err.message : 'Invalid Firebase env var credentials.';
       cachedInitError = safeMsg;
-      console.error(`[FirebaseAdmin] ${safeMsg} Falling back without crashing server.`);
+      console.warn(`[FirebaseAdmin] ${safeMsg} Falling back to local JSON ledger without crashing server.`);
     }
   }
 

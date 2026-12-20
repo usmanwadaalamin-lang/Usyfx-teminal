@@ -86,6 +86,7 @@ interface Props {
   selectedDrawingId?: string | null;
   onSelectDrawing?: (id: string | null) => void;
   onAddDrawing?: (drawing: ChartDrawing) => void;
+  onUpdateDrawing?: (drawing: ChartDrawing, commit?: boolean) => void;
   onRequestTextNote?: (point: DrawingPoint) => void;
   onHoverOhlc?: (info: HoverOhlcInfo | null) => void;
   alerts?: PriceAlertItem[];
@@ -174,6 +175,7 @@ export const CandleChart: React.FC<Props> = ({
   selectedDrawingId = null,
   onSelectDrawing,
   onAddDrawing,
+  onUpdateDrawing,
   onRequestTextNote,
   onHoverOhlc,
   alerts = [],
@@ -211,6 +213,12 @@ export const CandleChart: React.FC<Props> = ({
   const lastOrderBoundsKeyRef = useRef<string>('');
   const clickCallbackRef = useRef(onChartClickPrice);
   const hoverCallbackRef = useRef(onHoverOhlc);
+  const onUpdateDrawingRef = useRef(onUpdateDrawing);
+  const onSelectDrawingRef = useRef(onSelectDrawing);
+  const activeToolRef = useRef(activeTool);
+  const justInteractedDrawingRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
 
   // Interactive drawing draft state
   const [draftStart, setDraftStart] = useState<DrawingPoint | null>(null);
@@ -233,6 +241,25 @@ export const CandleChart: React.FC<Props> = ({
   useEffect(() => {
     hoverCallbackRef.current = onHoverOhlc;
   }, [onHoverOhlc]);
+
+  useEffect(() => {
+    onUpdateDrawingRef.current = onUpdateDrawing;
+  }, [onUpdateDrawing]);
+
+  useEffect(() => {
+    onSelectDrawingRef.current = onSelectDrawing;
+  }, [onSelectDrawing]);
+
+  useEffect(() => {
+    activeToolRef.current = activeTool;
+  }, [activeTool]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   // Reset pending 2-point draft when switching tool or symbol
   useEffect(() => {
@@ -662,10 +689,16 @@ export const CandleChart: React.FC<Props> = ({
     }
 
     chart.subscribeClick((param) => {
-      if (!param.point || !clickCallbackRef.current) return;
-      const clickedPrice = mainSeries.coordinateToPrice(param.point.y);
-      if (typeof clickedPrice === 'number' && Number.isFinite(clickedPrice)) {
-        clickCallbackRef.current(Number(clickedPrice.toFixed(decimals)));
+      if (!param.point) return;
+      if (clickCallbackRef.current) {
+        const clickedPrice = mainSeries.coordinateToPrice(param.point.y);
+        if (typeof clickedPrice === 'number' && Number.isFinite(clickedPrice)) {
+          clickCallbackRef.current(Number(clickedPrice.toFixed(decimals)));
+        }
+        return;
+      }
+      if (activeToolRef.current === 'cursor' && !justInteractedDrawingRef.current) {
+        onSelectDrawingRef.current?.(null);
       }
     });
 
@@ -1241,6 +1274,164 @@ export const CandleChart: React.FC<Props> = ({
     if (pt) setDraftCursor(pt);
   };
 
+  // Start dragging a drawing body or resizing one of its anchor/corner handles
+  const beginDrawingDrag = (
+    e: React.PointerEvent<SVGElement>,
+    drawing: ChartDrawing,
+    mode: 'move' | 'p0' | 'p1' | 'p0x_p1y' | 'p1x_p0y' | 'sl',
+  ) => {
+    if (activeTool !== 'cursor' || !containerRef.current) return;
+    e.stopPropagation();
+    e.preventDefault();
+
+    const rect = containerRef.current.getBoundingClientRect();
+    const startPt = screenToPoint(e.clientX - rect.left, e.clientY - rect.top);
+    if (!startPt) return;
+
+    dragCleanupRef.current?.();
+    onSelectDrawingRef.current?.(drawing.id);
+    setDraggingId(drawing.id);
+    justInteractedDrawingRef.current = true;
+
+    const chart = chartRef.current;
+    try {
+      chart?.applyOptions({ handleScroll: false, handleScale: false });
+    } catch {
+      // ignore if chart unmounted
+    }
+
+    const orig: ChartDrawing = {
+      ...drawing,
+      points: drawing.points.map((p) => ({ ...p })),
+    };
+    let latest: ChartDrawing = orig;
+    let moved = false;
+    const pipUnit = getPipUnit(symbol);
+    const roundPrice = (v: number) => Number(v.toFixed(decimals));
+
+    const handleMove = (ev: PointerEvent) => {
+      if (!containerRef.current) return;
+      const r = containerRef.current.getBoundingClientRect();
+      const clampedY = Math.max(4, Math.min(overlaySize.paneH - 4, ev.clientY - r.top));
+      const curPt = screenToPoint(ev.clientX - r.left, clampedY);
+      if (!curPt) return;
+
+      moved = true;
+      let next: ChartDrawing = orig;
+
+      if (mode === 'move') {
+        const dt = curPt.time - startPt.time;
+        const dp = curPt.price - startPt.price;
+        next = {
+          ...orig,
+          points: orig.points.map((pt) => ({
+            time: pt.time + dt,
+            price: roundPrice(pt.price + dp),
+          })),
+          slPrice: typeof orig.slPrice === 'number' ? roundPrice(orig.slPrice + dp) : undefined,
+        };
+      } else if (orig.points.length === 1) {
+        next = { ...orig, points: [curPt] };
+      } else if (orig.points.length >= 2) {
+        const [p0, p1] = orig.points;
+        if (mode === 'p0') {
+          let nextSl = orig.slPrice;
+          if ((orig.tool === 'long' || orig.tool === 'short') && typeof orig.slPrice === 'number') {
+            const isLong = orig.tool === 'long';
+            nextSl = isLong
+              ? Math.min(orig.slPrice, roundPrice(curPt.price - pipUnit))
+              : Math.max(orig.slPrice, roundPrice(curPt.price + pipUnit));
+          }
+          next = { ...orig, points: [curPt, p1], slPrice: nextSl };
+        } else if (mode === 'p1') {
+          next = { ...orig, points: [p0, curPt] };
+        } else if (mode === 'p0x_p1y') {
+          next = {
+            ...orig,
+            points: [
+              { time: curPt.time, price: p0.price },
+              { time: p1.time, price: curPt.price },
+            ],
+          };
+        } else if (mode === 'p1x_p0y') {
+          next = {
+            ...orig,
+            points: [
+              { time: p0.time, price: curPt.price },
+              { time: curPt.time, price: p1.price },
+            ],
+          };
+        } else if (mode === 'sl' && (orig.tool === 'long' || orig.tool === 'short')) {
+          const isLong = orig.tool === 'long';
+          const clampedSl = isLong
+            ? Math.min(curPt.price, roundPrice(p0.price - pipUnit))
+            : Math.max(curPt.price, roundPrice(p0.price + pipUnit));
+          next = {
+            ...orig,
+            points: [p0, { time: curPt.time, price: p1.price }],
+            slPrice: roundPrice(clampedSl),
+          };
+        }
+      }
+
+      latest = next;
+      onUpdateDrawingRef.current?.(next, false);
+    };
+
+    const finish = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      dragCleanupRef.current = null;
+      setDraggingId(null);
+      try {
+        chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
+      } catch {
+        // ignore if chart unmounted
+      }
+      if (moved) {
+        onUpdateDrawingRef.current?.(latest, true);
+      }
+      window.setTimeout(() => {
+        justInteractedDrawingRef.current = false;
+      }, 150);
+    };
+
+    dragCleanupRef.current = finish;
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  };
+
+  const renderResizeHandle = (
+    key: string,
+    cx: number,
+    cy: number,
+    strokeColor: string,
+    cursorCls: string,
+    onDown: (e: React.PointerEvent<SVGCircleElement>) => void,
+  ) => (
+    <g key={key}>
+      <circle
+        cx={cx}
+        cy={cy}
+        r={18}
+        fill="transparent"
+        className={`pointer-events-auto touch-none ${cursorCls}`}
+        onPointerDown={onDown}
+      />
+      <circle
+        cx={cx}
+        cy={cy}
+        r={5.5}
+        fill="#FFFFFF"
+        stroke={strokeColor}
+        strokeWidth={2.2}
+        className="pointer-events-none"
+      />
+    </g>
+  );
+
   // Render a single ChartDrawing in SVG coordinates
   const renderDrawingSvg = (d: ChartDrawing, isPreview = false) => {
     const plotW = Math.max(0, overlaySize.w - 58);
@@ -1250,17 +1441,31 @@ export const CandleChart: React.FC<Props> = ({
     const isSel = selectedDrawingId === d.id && !isPreview;
     const strokeW = isSel ? 2.4 : 1.7;
     const dash = isPreview ? '5 4' : undefined;
+    const interactive = !isPreview && activeTool === 'cursor';
+    const hitCls = interactive ? 'pointer-events-auto touch-none cursor-grab active:cursor-grabbing' : 'pointer-events-none';
+    const isBeingDragged = draggingId === d.id;
 
     if (d.tool === 'hline' && d.points[0]) {
       const s1 = pointToScreen(d.points[0]);
       if (!s1 || s1.y < -4 || s1.y > paneH + 4) return null;
       return (
         <g key={d.id} opacity={isPreview ? 0.8 : 1}>
-          <line x1={0} y1={s1.y} x2={plotW} y2={s1.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} />
-          <rect x={plotW - 58} y={s1.y - 9} width={56} height={17} rx={3} fill={d.color} />
-          <text x={plotW - 30} y={s1.y + 3.5} textAnchor="middle" fill="#fff" fontSize={9.5} fontFamily="JetBrains Mono, monospace" fontWeight={700}>
+          <line
+            x1={0}
+            y1={s1.y}
+            x2={plotW}
+            y2={s1.y}
+            stroke="transparent"
+            strokeWidth={20}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={0} y1={s1.y} x2={plotW} y2={s1.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} className="pointer-events-none" />
+          <rect x={plotW - 58} y={s1.y - 9} width={56} height={17} rx={3} fill={d.color} className="pointer-events-none" />
+          <text x={plotW - 30} y={s1.y + 3.5} textAnchor="middle" fill="#fff" fontSize={9.5} fontFamily="JetBrains Mono, monospace" fontWeight={700} className="pointer-events-none">
             {d.points[0].price.toFixed(decimals)}
           </text>
+          {isSel && renderResizeHandle('h0', plotW * 0.5, s1.y, d.color, 'cursor-ns-resize', (e) => beginDrawingDrag(e, d, 'p0'))}
         </g>
       );
     }
@@ -1270,12 +1475,23 @@ export const CandleChart: React.FC<Props> = ({
       if (!s1 || s1.y < -4 || s1.y > paneH + 4) return null;
       return (
         <g key={d.id} opacity={isPreview ? 0.8 : 1}>
-          <line x1={Math.max(0, s1.x)} y1={s1.y} x2={plotW} y2={s1.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} />
-          <circle cx={s1.x} cy={s1.y} r={3.5} fill={d.color} stroke="#fff" strokeWidth={1} />
-          <rect x={plotW - 58} y={s1.y - 9} width={56} height={17} rx={3} fill={d.color} />
-          <text x={plotW - 30} y={s1.y + 3.5} textAnchor="middle" fill="#fff" fontSize={9.5} fontFamily="JetBrains Mono, monospace" fontWeight={700}>
+          <line
+            x1={Math.max(0, s1.x)}
+            y1={s1.y}
+            x2={plotW}
+            y2={s1.y}
+            stroke="transparent"
+            strokeWidth={20}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={Math.max(0, s1.x)} y1={s1.y} x2={plotW} y2={s1.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} className="pointer-events-none" />
+          <circle cx={s1.x} cy={s1.y} r={3.5} fill={d.color} stroke="#fff" strokeWidth={1} className="pointer-events-none" />
+          <rect x={plotW - 58} y={s1.y - 9} width={56} height={17} rx={3} fill={d.color} className="pointer-events-none" />
+          <text x={plotW - 30} y={s1.y + 3.5} textAnchor="middle" fill="#fff" fontSize={9.5} fontFamily="JetBrains Mono, monospace" fontWeight={700} className="pointer-events-none">
             {d.points[0].price.toFixed(decimals)}
           </text>
+          {isSel && renderResizeHandle('h0', s1.x, s1.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
         </g>
       );
     }
@@ -1285,7 +1501,18 @@ export const CandleChart: React.FC<Props> = ({
       if (!s1 || s1.x < -4 || s1.x > plotW + 4) return null;
       return (
         <g key={d.id} opacity={isPreview ? 0.8 : 1}>
-          <line x1={s1.x} y1={0} x2={s1.x} y2={paneH} stroke={d.color} strokeWidth={strokeW} strokeDasharray="4 3" />
+          <line
+            x1={s1.x}
+            y1={0}
+            x2={s1.x}
+            y2={paneH}
+            stroke="transparent"
+            strokeWidth={20}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={s1.x} y1={0} x2={s1.x} y2={paneH} stroke={d.color} strokeWidth={strokeW} strokeDasharray="4 3" className="pointer-events-none" />
+          {isSel && renderResizeHandle('h0', s1.x, paneH * 0.5, d.color, 'cursor-ew-resize', (e) => beginDrawingDrag(e, d, 'p0'))}
         </g>
       );
     }
@@ -1297,8 +1524,19 @@ export const CandleChart: React.FC<Props> = ({
       const boxW = Math.max(46, label.length * 6.8 + 14);
       return (
         <g key={d.id}>
-          <rect x={s1.x - 4} y={s1.y - 18} width={boxW} height={20} rx={5} fill="rgba(19,23,34,0.92)" stroke={d.color} strokeWidth={1.2} />
-          <text x={s1.x + 3} y={s1.y - 4.5} fill="#F8FAFC" fontSize={10.5} fontWeight={600} fontFamily="Plus Jakarta Sans, sans-serif">
+          <rect
+            x={s1.x - 4}
+            y={s1.y - 18}
+            width={boxW}
+            height={20}
+            rx={5}
+            fill="rgba(19,23,34,0.92)"
+            stroke={isSel ? '#FFFFFF' : d.color}
+            strokeWidth={isSel ? 1.8 : 1.2}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <text x={s1.x + 3} y={s1.y - 4.5} fill="#F8FAFC" fontSize={10.5} fontWeight={600} fontFamily="Plus Jakarta Sans, sans-serif" className="pointer-events-none">
             {label}
           </text>
         </g>
@@ -1316,9 +1554,29 @@ export const CandleChart: React.FC<Props> = ({
     if (d.tool === 'trendline') {
       return (
         <g key={d.id} opacity={isPreview ? 0.82 : 1}>
-          <line x1={s1.x} y1={s1.y} x2={s2.x} y2={s2.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} />
-          <circle cx={s1.x} cy={s1.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} />
-          <circle cx={s2.x} cy={s2.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} />
+          <line
+            x1={s1.x}
+            y1={s1.y}
+            x2={s2.x}
+            y2={s2.y}
+            stroke="transparent"
+            strokeWidth={22}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={s1.x} y1={s1.y} x2={s2.x} y2={s2.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} className="pointer-events-none" />
+          {!isSel && (
+            <>
+              <circle cx={s1.x} cy={s1.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} className="pointer-events-none" />
+              <circle cx={s2.x} cy={s2.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} className="pointer-events-none" />
+            </>
+          )}
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p1'))}
+            </>
+          )}
         </g>
       );
     }
@@ -1331,9 +1589,29 @@ export const CandleChart: React.FC<Props> = ({
       const endY = scale > 0 ? s1.y + dy * scale : s2.y;
       return (
         <g key={d.id} opacity={isPreview ? 0.82 : 1}>
-          <line x1={s1.x} y1={s1.y} x2={endX} y2={endY} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} />
-          <circle cx={s1.x} cy={s1.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} />
-          <circle cx={s2.x} cy={s2.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} />
+          <line
+            x1={s1.x}
+            y1={s1.y}
+            x2={endX}
+            y2={endY}
+            stroke="transparent"
+            strokeWidth={22}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={s1.x} y1={s1.y} x2={endX} y2={endY} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} className="pointer-events-none" />
+          {!isSel && (
+            <>
+              <circle cx={s1.x} cy={s1.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} className="pointer-events-none" />
+              <circle cx={s2.x} cy={s2.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} className="pointer-events-none" />
+            </>
+          )}
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p1'))}
+            </>
+          )}
         </g>
       );
     }
@@ -1341,13 +1619,36 @@ export const CandleChart: React.FC<Props> = ({
     if (d.tool === 'rect') {
       const x = Math.min(s1.x, s2.x);
       const y = Math.min(s1.y, s2.y);
-      const w = Math.max(4, Math.abs(s2.x - s1.x));
-      const h = Math.max(4, Math.abs(s2.y - s1.y));
+      const w = Math.max(8, Math.abs(s2.x - s1.x));
+      const h = Math.max(8, Math.abs(s2.y - s1.y));
       return (
-        <g key={d.id} opacity={isPreview ? 0.78 : 1}>
-          <rect x={x} y={y} width={w} height={h} fill={`${d.color}28`} stroke={d.color} strokeWidth={1.4} strokeDasharray={dash} />
-          <circle cx={s1.x} cy={s1.y} r={3} fill={d.color} />
-          <circle cx={s2.x} cy={s2.y} r={3} fill={d.color} />
+        <g key={d.id} opacity={isPreview ? 0.78 : isBeingDragged ? 0.92 : 1}>
+          <rect
+            x={x}
+            y={y}
+            width={w}
+            height={h}
+            fill={`${d.color}${isSel ? '34' : '28'}`}
+            stroke={d.color}
+            strokeWidth={isSel ? 2.1 : 1.4}
+            strokeDasharray={dash}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          {!isSel && (
+            <>
+              <circle cx={s1.x} cy={s1.y} r={3} fill={d.color} className="pointer-events-none" />
+              <circle cx={s2.x} cy={s2.y} r={3} fill={d.color} className="pointer-events-none" />
+            </>
+          )}
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, d.color, 'cursor-nwse-resize', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, d.color, 'cursor-nwse-resize', (e) => beginDrawingDrag(e, d, 'p1'))}
+              {renderResizeHandle('h2', s1.x, s2.y, d.color, 'cursor-nesw-resize', (e) => beginDrawingDrag(e, d, 'p0x_p1y'))}
+              {renderResizeHandle('h3', s2.x, s1.y, d.color, 'cursor-nesw-resize', (e) => beginDrawingDrag(e, d, 'p1x_p0y'))}
+            </>
+          )}
         </g>
       );
     }
@@ -1355,10 +1656,21 @@ export const CandleChart: React.FC<Props> = ({
     if (d.tool === 'fib') {
       const leftX = Math.max(0, Math.min(s1.x, s2.x));
       const rightX = Math.min(plotW, Math.max(s1.x, s2.x, leftX + 70));
+      const topY = Math.min(s1.y, s2.y);
+      const boxH = Math.max(18, Math.abs(s2.y - s1.y));
       const diff = p2.price - p1.price;
       return (
         <g key={d.id} opacity={isPreview ? 0.8 : 1}>
-          <line x1={s1.x} y1={s1.y} x2={s2.x} y2={s2.y} stroke="#94A3B8" strokeWidth={1} strokeDasharray="3 3" />
+          <rect
+            x={leftX}
+            y={topY}
+            width={Math.max(20, rightX - leftX)}
+            height={boxH}
+            fill="transparent"
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={s1.x} y1={s1.y} x2={s2.x} y2={s2.y} stroke="#94A3B8" strokeWidth={1} strokeDasharray="3 3" className="pointer-events-none" />
           {FIB_LEVELS.map((lv, idx) => {
             const lvlPrice = p2.price - diff * lv.ratio;
             const lpt = pointToScreen({ time: p1.time, price: lvlPrice });
@@ -1376,12 +1688,13 @@ export const CandleChart: React.FC<Props> = ({
                     width={rightX - leftX}
                     height={Math.abs(npt.y - lpt.y)}
                     fill={`${lv.color}12`}
+                    className="pointer-events-none"
                   />
                 );
               }
             }
             return (
-              <g key={lv.ratio}>
+              <g key={lv.ratio} className="pointer-events-none">
                 {bandEl}
                 <line x1={leftX} y1={lpt.y} x2={rightX} y2={lpt.y} stroke={lv.color} strokeWidth={1.1} />
                 <text
@@ -1397,6 +1710,12 @@ export const CandleChart: React.FC<Props> = ({
               </g>
             );
           })}
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, '#2962FF', 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, '#2962FF', 'cursor-move', (e) => beginDrawingDrag(e, d, 'p1'))}
+            </>
+          )}
         </g>
       );
     }
@@ -1406,8 +1725,13 @@ export const CandleChart: React.FC<Props> = ({
       const entry = p1.price;
       const tp = p2.price;
       const tpDist = Math.abs(tp - entry);
-      const slDist = Math.max(pipUnit * 2, tpDist * 0.5); // clean default 1:2 R:R
-      const sl = isLong ? entry - slDist : entry + slDist;
+      const defaultSlDist = Math.max(pipUnit * 2, tpDist * 0.5);
+      const sl = typeof d.slPrice === 'number' && Number.isFinite(d.slPrice)
+        ? d.slPrice
+        : isLong
+          ? entry - defaultSlDist
+          : entry + defaultSlDist;
+      const slDist = Math.max(pipUnit * 0.1, Math.abs(entry - sl));
       const slPt = pointToScreen({ time: p2.time, price: sl });
       if (!slPt) return null;
       const x = Math.min(s1.x, s2.x);
@@ -1425,7 +1749,9 @@ export const CandleChart: React.FC<Props> = ({
             height={Math.max(4, Math.abs(s2.y - s1.y))}
             fill="rgba(8, 153, 129, 0.24)"
             stroke="#089981"
-            strokeWidth={1.2}
+            strokeWidth={isSel ? 1.8 : 1.2}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
           />
           {/* Stop Loss Zone */}
           <rect
@@ -1435,19 +1761,28 @@ export const CandleChart: React.FC<Props> = ({
             height={Math.max(4, Math.abs(slPt.y - s1.y))}
             fill="rgba(242, 54, 69, 0.24)"
             stroke="#F23645"
-            strokeWidth={1.2}
+            strokeWidth={isSel ? 1.8 : 1.2}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
           />
-          <line x1={x} y1={s1.y} x2={x + w} y2={s1.y} stroke="#E2E8F0" strokeWidth={1.2} />
-          <text x={x + 4} y={s2.y + (isLong ? 12 : -4)} fill="#34D399" fontSize={9.5} fontWeight={700} fontFamily="JetBrains Mono, monospace">
+          <line x1={x} y1={s1.y} x2={x + w} y2={s1.y} stroke="#E2E8F0" strokeWidth={1.2} className="pointer-events-none" />
+          <text x={x + 4} y={s2.y + (isLong ? 12 : -4)} fill="#34D399" fontSize={9.5} fontWeight={700} fontFamily="JetBrains Mono, monospace" className="pointer-events-none">
             TP +{tpPips.toFixed(1)}p
           </text>
-          <text x={x + 4} y={slPt.y + (isLong ? -4 : 12)} fill="#FDA4AF" fontSize={9.5} fontWeight={700} fontFamily="JetBrains Mono, monospace">
+          <text x={x + 4} y={slPt.y + (isLong ? -4 : 12)} fill="#FDA4AF" fontSize={9.5} fontWeight={700} fontFamily="JetBrains Mono, monospace" className="pointer-events-none">
             SL -{slPips.toFixed(1)}p
           </text>
-          <rect x={x + w / 2 - 26} y={s1.y - 9} width={52} height={17} rx={4} fill="#131722" stroke="#94A3B8" strokeWidth={0.9} />
-          <text x={x + w / 2} y={s1.y + 3} textAnchor="middle" fill="#FFFFFF" fontSize={9.5} fontWeight={700} fontFamily="JetBrains Mono, monospace">
+          <rect x={x + w / 2 - 26} y={s1.y - 9} width={52} height={17} rx={4} fill="#131722" stroke="#94A3B8" strokeWidth={0.9} className="pointer-events-none" />
+          <text x={x + w / 2} y={s1.y + 3} textAnchor="middle" fill="#FFFFFF" fontSize={9.5} fontWeight={700} fontFamily="JetBrains Mono, monospace" className="pointer-events-none">
             1:{rr.toFixed(1)}
           </text>
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, '#94A3B8', 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, '#089981', 'cursor-ns-resize', (e) => beginDrawingDrag(e, d, 'p1'))}
+              {renderResizeHandle('hsl', s2.x, slPt.y, '#F23645', 'cursor-ns-resize', (e) => beginDrawingDrag(e, d, 'sl'))}
+            </>
+          )}
         </g>
       );
     }
@@ -1465,8 +1800,19 @@ export const CandleChart: React.FC<Props> = ({
       const stroke = up ? '#089981' : '#F23645';
       return (
         <g key={d.id}>
-          <rect x={x} y={y} width={w} height={h} fill={fill} stroke={stroke} strokeWidth={1.2} strokeDasharray="3 2" />
-          <rect x={x + w / 2 - 58} y={y + (up ? -26 : h + 6)} width={116} height={22} rx={5} fill={stroke} />
+          <rect
+            x={x}
+            y={y}
+            width={w}
+            height={h}
+            fill={fill}
+            stroke={stroke}
+            strokeWidth={isSel ? 2 : 1.2}
+            strokeDasharray="3 2"
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <rect x={x + w / 2 - 58} y={y + (up ? -26 : h + 6)} width={116} height={22} rx={5} fill={stroke} className="pointer-events-none" />
           <text
             x={x + w / 2}
             y={y + (up ? -12 : h + 20)}
@@ -1475,11 +1821,20 @@ export const CandleChart: React.FC<Props> = ({
             fontSize={9.5}
             fontWeight={700}
             fontFamily="JetBrains Mono, monospace"
+            className="pointer-events-none"
           >
             {pips >= 0 ? '+' : ''}
             {pips.toFixed(1)}p ({pct >= 0 ? '+' : ''}
             {pct.toFixed(2)}%) · {bars}b
           </text>
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, stroke, 'cursor-nwse-resize', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, stroke, 'cursor-nwse-resize', (e) => beginDrawingDrag(e, d, 'p1'))}
+              {renderResizeHandle('h2', s1.x, s2.y, stroke, 'cursor-nesw-resize', (e) => beginDrawingDrag(e, d, 'p0x_p1y'))}
+              {renderResizeHandle('h3', s2.x, s1.y, stroke, 'cursor-nesw-resize', (e) => beginDrawingDrag(e, d, 'p1x_p0y'))}
+            </>
+          )}
         </g>
       );
     }

@@ -83,7 +83,7 @@ export const TradingLeftToolbar: React.FC<Props> = ({
   return (
     <aside
       aria-label="Drawing Tools"
-      className="absolute top-1 bottom-1 left-1 z-30 w-[38px] rounded-xl bg-[#131722]/95 border border-zinc-800/90 backdrop-blur-md flex flex-col items-center py-1 gap-0.5 overflow-y-auto no-scrollbar shadow-2xl"
+      className="absolute top-1 bottom-1 left-1 z-30 w-[34px] rounded-xl bg-[#131722]/95 border border-zinc-800/90 backdrop-blur-md flex flex-col items-center py-0.5 gap-0.5 overflow-y-auto no-scrollbar shadow-2xl"
     >
       {TOOL_BUTTONS.map((btn) => {
         const active = activeTool === btn.id;
@@ -94,7 +94,7 @@ export const TradingLeftToolbar: React.FC<Props> = ({
             onClick={() => onSelectTool(btn.id)}
             title={TOOL_META[btn.id].label}
             aria-label={TOOL_META[btn.id].label}
-            className={`w-[30px] h-[30px] shrink-0 rounded-lg flex items-center justify-center transition ${
+            className={`w-[28px] h-[25px] shrink-0 rounded-md flex items-center justify-center transition ${
               active
                 ? 'bg-[#2962FF] text-white shadow-sm'
                 : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'
@@ -105,17 +105,17 @@ export const TradingLeftToolbar: React.FC<Props> = ({
         );
       })}
 
-      <div className="w-5 h-px bg-zinc-800 my-0.5 shrink-0" />
+      <div className="w-4 h-px bg-zinc-800 my-0.5 shrink-0" />
 
       <button
         type="button"
         onClick={onCycleColor}
-        title={`Color (tap to switch)`}
+        title="Color (tap to switch)"
         aria-label="Switch drawing color"
-        className="w-[30px] h-[28px] shrink-0 rounded-lg flex items-center justify-center hover:bg-zinc-800 transition"
+        className="w-[28px] h-[24px] shrink-0 rounded-md flex items-center justify-center hover:bg-zinc-800 transition"
       >
         <span
-          className="w-4 h-4 rounded-full border-2 border-white/60 shadow-inner"
+          className="w-3.5 h-3.5 rounded-full border-2 border-white/60 shadow-inner"
           style={{ backgroundColor: color, boxShadow: `0 0 0 1px ${nextColor}33` }}
         />
       </button>
@@ -126,7 +126,7 @@ export const TradingLeftToolbar: React.FC<Props> = ({
         onClick={onUndo}
         title="Undo last drawing"
         aria-label="Undo last drawing"
-        className="w-[30px] h-[28px] shrink-0 rounded-lg flex items-center justify-center text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-30 transition"
+        className="w-[28px] h-[23px] shrink-0 rounded-md flex items-center justify-center text-zinc-300 hover:bg-zinc-800 hover:text-white disabled:opacity-30 transition"
       >
         <Undo2 className="w-3.5 h-3.5" />
       </button>
@@ -137,19 +137,19 @@ export const TradingLeftToolbar: React.FC<Props> = ({
         onClick={onClearAll}
         title="Clear all drawings"
         aria-label="Clear all drawings"
-        className="w-[30px] h-[28px] shrink-0 rounded-lg flex items-center justify-center text-zinc-400 hover:bg-[#F23645]/20 hover:text-[#F23645] disabled:opacity-30 transition"
+        className="w-[28px] h-[23px] shrink-0 rounded-md flex items-center justify-center text-zinc-400 hover:bg-[#F23645]/20 hover:text-[#F23645] disabled:opacity-30 transition"
       >
         <Trash2 className="w-3.5 h-3.5" />
       </button>
 
-      <div className="flex-1 min-h-[2px]" />
+      <div className="flex-1 min-h-[1px]" />
 
       <button
         type="button"
         onClick={onClose}
         title="Close toolbar"
         aria-label="Close drawing toolbar"
-        className="w-[30px] h-[26px] shrink-0 rounded-lg flex items-center justify-center text-zinc-500 hover:bg-zinc-800 hover:text-white transition"
+        className="w-[28px] h-[22px] shrink-0 rounded-md flex items-center justify-center text-zinc-500 hover:bg-zinc-800 hover:text-white transition"
       >
         <X className="w-3.5 h-3.5" />
       </button>

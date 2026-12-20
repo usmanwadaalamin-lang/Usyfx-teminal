@@ -23,6 +23,7 @@ export interface ChartDrawing {
   points: DrawingPoint[];
   color: string;
   text?: string;
+  slPrice?: number;
 }
 
 export const DRAWING_COLORS = [

@@ -7,12 +7,15 @@ import {
   Layers,
   Maximize2,
   Minimize2,
+  Minus,
   Pause,
   Pencil,
   Play,
+  Plus,
   RotateCcw,
   SkipForward,
   SlidersHorizontal,
+  Trash2,
   Trophy,
   X,
 } from 'lucide-react';
@@ -224,7 +227,83 @@ export const TradingChartTab: React.FC<Props> = ({
     });
     if (drw.tool !== 'hline' && drw.tool !== 'hray' && drw.tool !== 'vline') {
       setActiveTool('cursor');
+      setSelectedDrawingId(drw.id);
     }
+  };
+
+  const handleUpdateDrawing = (updated: ChartDrawing, commit = true) => {
+    setDrawings((prev) => {
+      const next = prev.map((d) => (d.id === updated.id ? updated : d));
+      if (commit) saveDrawings(selectedSymbol, next);
+      return next;
+    });
+  };
+
+  const handleScaleSelectedDrawing = (factor: number) => {
+    if (!selectedDrawingId) return;
+    const dec = activeQuote?.decimals ?? 5;
+    const step = TF_SECONDS[timeframe] || 300;
+    const roundPx = (v: number) => Number(v.toFixed(dec));
+    const minPriceStep = Math.pow(10, -dec) * 3;
+
+    setDrawings((prev) => {
+      const next = prev.map((d) => {
+        if (d.id !== selectedDrawingId || d.points.length < 2) return d;
+        const [p0, p1] = d.points;
+
+        // Long / Short: scale TP & SL distance from entry price and box width around entry time
+        if (d.tool === 'long' || d.tool === 'short') {
+          const isLong = d.tool === 'long';
+          const entry = p0.price;
+          const tpDiff = (p1.price - entry) * factor;
+          const rawTp = entry + (Math.abs(tpDiff) < minPriceStep ? (isLong ? minPriceStep : -minPriceStep) : tpDiff);
+          const origSlDist =
+            typeof d.slPrice === 'number' && Number.isFinite(d.slPrice)
+              ? Math.abs(entry - d.slPrice)
+              : Math.max(minPriceStep, Math.abs(p1.price - entry) * 0.5);
+          const nextSlDist = Math.max(minPriceStep, origSlDist * factor);
+          const nextSl = isLong ? entry - nextSlDist : entry + nextSlDist;
+          const rawTimeSpan = Math.max(step * 2, Math.abs(p1.time - p0.time) * factor);
+          const nextTime = p1.time >= p0.time ? p0.time + rawTimeSpan : p0.time - rawTimeSpan;
+          return {
+            ...d,
+            points: [p0, { time: Math.round(nextTime), price: roundPx(rawTp) }],
+            slPrice: roundPx(nextSl),
+          };
+        }
+
+        // Other 2-point drawings (rect, trendline, ray, fib, measure): scale around center
+        const midTime = (p0.time + p1.time) / 2;
+        const midPrice = (p0.price + p1.price) / 2;
+        const halfTime = Math.max(step, (Math.abs(p1.time - p0.time) / 2) * factor);
+        const halfPrice = Math.max(minPriceStep, (Math.abs(p1.price - p0.price) / 2) * factor);
+        const tSign = p1.time >= p0.time ? 1 : -1;
+        const pSign = p1.price >= p0.price ? 1 : -1;
+
+        return {
+          ...d,
+          points: [
+            { time: Math.round(midTime - tSign * halfTime), price: roundPx(midPrice - pSign * halfPrice) },
+            { time: Math.round(midTime + tSign * halfTime), price: roundPx(midPrice + pSign * halfPrice) },
+          ],
+        };
+      });
+      saveDrawings(selectedSymbol, next);
+      return next;
+    });
+  };
+
+  const handleCycleSelectedDrawingColor = () => {
+    if (!selectedDrawingId) return;
+    setDrawings((prev) => {
+      const next = prev.map((d) => {
+        if (d.id !== selectedDrawingId) return d;
+        const idx = DRAWING_COLORS.indexOf(d.color);
+        return { ...d, color: DRAWING_COLORS[(idx + 1) % DRAWING_COLORS.length] };
+      });
+      saveDrawings(selectedSymbol, next);
+      return next;
+    });
   };
 
   const handleDeleteDrawing = (id: string) => {
@@ -708,6 +787,7 @@ export const TradingChartTab: React.FC<Props> = ({
           selectedDrawingId={selectedDrawingId}
           onSelectDrawing={setSelectedDrawingId}
           onAddDrawing={handleAddDrawing}
+          onUpdateDrawing={handleUpdateDrawing}
           onRequestTextNote={(pt) => {
             setPendingTextPoint(pt);
             setTextNoteInput('');
@@ -782,7 +862,7 @@ export const TradingChartTab: React.FC<Props> = ({
           return (
             <div
               className={`pointer-events-none absolute top-1.5 z-20 flex flex-col gap-1 max-w-[calc(100%-70px)] ${
-                showDrawingRail ? 'left-[44px]' : 'left-1.5'
+                showDrawingRail ? 'left-[42px]' : 'left-1.5'
               }`}
             >
               {/* Quick Control Row: Draw Tools Toggle + fx Indicators */}
@@ -930,6 +1010,81 @@ export const TradingChartTab: React.FC<Props> = ({
             Tap chart to place S/R line
           </div>
         )}
+
+        {/* Selected Drawing Floating Action Bar: Shrink / Enlarge / Color / Delete / Done */}
+        {(() => {
+          const selDrawing =
+            chartMode === 'native' && activeTool === 'cursor' && selectedDrawingId
+              ? drawings.find((d) => d.id === selectedDrawingId) || null
+              : null;
+          if (!selDrawing || replayIndex !== null) return null;
+          const canScale = selDrawing.points.length >= 2;
+          return (
+            <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 z-30 rounded-xl bg-[#131722]/95 border border-zinc-700/90 backdrop-blur-md px-2 py-1 flex items-center gap-1 shadow-2xl max-w-[calc(100%-24px)]">
+              <span className="text-[10px] font-bold text-zinc-200 px-1 truncate max-w-[78px]">
+                {TOOL_META[selDrawing.tool].label}
+              </span>
+
+              {canScale && (
+                <>
+                  <div className="h-4 w-px bg-zinc-700 mx-0.5 shrink-0" />
+                  <button
+                    type="button"
+                    onClick={() => handleScaleSelectedDrawing(0.8)}
+                    title="Shrink drawing (-20%)"
+                    aria-label="Shrink drawing"
+                    className="h-7 w-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-white flex items-center justify-center transition shrink-0"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleScaleSelectedDrawing(1.25)}
+                    title="Enlarge drawing (+25%)"
+                    aria-label="Enlarge drawing"
+                    className="h-7 w-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 text-white flex items-center justify-center transition shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
+
+              <div className="h-4 w-px bg-zinc-700 mx-0.5 shrink-0" />
+              <button
+                type="button"
+                onClick={handleCycleSelectedDrawingColor}
+                title="Change color"
+                aria-label="Change drawing color"
+                className="h-7 w-7 rounded-lg bg-zinc-800 hover:bg-zinc-700 active:scale-95 flex items-center justify-center transition shrink-0"
+              >
+                <span
+                  className="w-3.5 h-3.5 rounded-full border border-white/70"
+                  style={{ backgroundColor: selDrawing.color }}
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleDeleteDrawing(selDrawing.id)}
+                title="Delete drawing"
+                aria-label="Delete drawing"
+                className="h-7 w-7 rounded-lg bg-[#F23645]/15 hover:bg-[#F23645]/30 active:scale-95 text-[#F23645] flex items-center justify-center transition shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSelectedDrawingId(null)}
+                title="Done editing"
+                aria-label="Done editing"
+                className="h-7 w-7 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white flex items-center justify-center transition shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          );
+        })()}
 
         {replayIndex !== null && (
           <div className="absolute bottom-2 left-1/2 -translate-x-1/2 z-20 rounded-xl bg-[#141518]/95 border border-zinc-700 backdrop-blur px-2.5 py-1.5 flex items-center gap-1.5 shadow-xl">

@@ -66,6 +66,56 @@ export interface PropAccountRules {
   minTradingDays: number;
 }
 
+export type TradeMirrorEventAction =
+  | 'OPEN_MARKET'
+  | 'PENDING_PLACED'
+  | 'PENDING_TRIGGERED'
+  | 'MODIFY_SLTP'
+  | 'CLOSE_MANUAL'
+  | 'CLOSE_AUTO'
+  | 'CANCEL_PENDING'
+  | 'BLOCKED_SHORT_HOLD';
+
+export interface TradeMirrorEvent {
+  id: string;
+  action: TradeMirrorEventAction;
+  accountId: string;
+  loginId: string;
+  traderName: string;
+  partnerId?: string;
+  partnerName?: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'MARKET' | 'BUY_LIMIT' | 'SELL_LIMIT' | 'BUY_STOP' | 'SELL_STOP';
+  lotSize: number;
+  entryPrice: number;
+  exitPrice: number | null;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  pnlUsd: number | null;
+  durationSec: number | null;
+  closeReason: 'MANUAL' | 'SL' | 'TP' | 'STOP_OUT' | null;
+  isMirrored: boolean;
+  flaggedShortHold: boolean;
+  telegramSent: boolean;
+  createdAt: string;
+}
+
+export const MIN_TRADE_HOLD_SECONDS = 180;
+
+export interface PropFirmPartner {
+  id: string;
+  name: string;
+  slug: string;
+  loginPrefix: string;
+  secretHash: string;
+  secretPreview: string;
+  status: 'active' | 'revoked';
+  defaultCompetitionName: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
 export interface IssuedPropAccount {
   accountId: string;
   loginId: string;
@@ -74,9 +124,12 @@ export interface IssuedPropAccount {
   traderName: string;
   traderEmail: string;
   competitionName: string;
+  partnerId?: string;
+  partnerName?: string;
   accountSize: number;
   paymentReference: string | null;
   status: 'active' | 'suspended';
+  isMirrored?: boolean;
   createdAt: string;
   lastLoginAt: string | null;
   rules: PropAccountRules;
@@ -92,6 +145,8 @@ export interface UserLedger {
   leverage?: number;
   loginId?: string | null;
   competitionName?: string | null;
+  partnerId?: string | null;
+  partnerName?: string | null;
   isPropAccount?: boolean;
   propRules?: PropAccountRules;
   challengeAccountSize?: number;
@@ -119,18 +174,25 @@ interface PendingPaystackIntent {
 interface StoreShape {
   users: Record<string, UserLedger>;
   issuedAccounts: Record<string, IssuedPropAccount>;
+  partners: Record<string, PropFirmPartner>;
   processedReferences: Record<string, boolean>;
   pendingIntents: Record<string, PendingPaystackIntent>;
+  tradeEvents: TradeMirrorEvent[];
 }
 
 export type StorageMode = 'firestore' | 'local_fallback';
 
 const COL_LEDGERS = 'server_ledgers';
 const COL_PROPFIRM_ACCOUNTS = 'propfirm_accounts';
+const COL_PARTNERS = 'propfirm_partners';
 const COL_PROCESSED_REFS = 'server_processed_refs';
 const COL_PENDING_INTENTS = 'server_pending_intents';
+const COL_TRADE_EVENTS = 'admin_trade_events';
 const MAX_BATCH_OPS = 400;
 const MAX_CLOSED_TRADES_KEPT = 120;
+const MAX_TRADE_EVENTS_KEPT = 200;
+export const DEFAULT_PARTNER_ID = 'default';
+export const DEFAULT_PARTNER_NAME = 'Usy FX Academy';
 
 const DATA_DIR = path.resolve(process.cwd(), '.usy_data');
 const DATA_FILE = path.join(DATA_DIR, 'ledger.json');
@@ -146,8 +208,10 @@ const DEFAULT_RULES: PropAccountRules = {
 const DEFAULT_STORE: StoreShape = {
   users: {},
   issuedAccounts: {},
+  partners: {},
   processedReferences: {},
   pendingIntents: {},
+  tradeEvents: [],
 };
 
 let storeCache: StoreShape | null = null;
@@ -156,12 +220,15 @@ let storageError: string | null = null;
 let initialized = false;
 let flushPromise: Promise<void> = Promise.resolve();
 let backgroundFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingAutoMirrorEvents: TradeMirrorEvent[] = [];
 
 const dirtyUsers = new Set<string>();
 const dirtyAccounts = new Set<string>();
+const dirtyPartners = new Set<string>();
 const dirtyProcessedRefs = new Set<string>();
 const dirtyPendingIntents = new Set<string>();
 const deletedPendingIntents = new Set<string>();
+const dirtyEvents = new Set<string>();
 
 function safeRefDocId(reference: string): string {
   return crypto.createHash('sha256').update(reference).digest('hex');
@@ -182,8 +249,12 @@ function loadLocalFallbackStore(): StoreShape {
       return {
         users: parsed.users || {},
         issuedAccounts: parsed.issuedAccounts || {},
+        partners: parsed.partners || {},
         processedReferences: parsed.processedReferences || {},
         pendingIntents: parsed.pendingIntents || {},
+        tradeEvents: Array.isArray(parsed.tradeEvents)
+          ? parsed.tradeEvents.slice(0, MAX_TRADE_EVENTS_KEPT)
+          : [],
       };
     }
   } catch (err) {
@@ -236,18 +307,22 @@ function hasDirtyWrites(): boolean {
   return (
     dirtyUsers.size > 0 ||
     dirtyAccounts.size > 0 ||
+    dirtyPartners.size > 0 ||
     dirtyProcessedRefs.size > 0 ||
     dirtyPendingIntents.size > 0 ||
-    deletedPendingIntents.size > 0
+    deletedPendingIntents.size > 0 ||
+    dirtyEvents.size > 0
   );
 }
 
 function clearDirtySets(): void {
   dirtyUsers.clear();
   dirtyAccounts.clear();
+  dirtyPartners.clear();
   dirtyProcessedRefs.clear();
   dirtyPendingIntents.clear();
   deletedPendingIntents.clear();
+  dirtyEvents.clear();
 }
 
 function scheduleBackgroundFlush(): void {
@@ -264,13 +339,17 @@ function scheduleBackgroundFlush(): void {
 function markDirty(opts: {
   userUid?: string;
   accountLoginId?: string;
+  partnerId?: string;
   processedRef?: string;
   pendingIntentRef?: string;
   deletePendingIntentRef?: string;
+  eventId?: string;
 }): void {
   if (opts.userUid) dirtyUsers.add(opts.userUid);
   if (opts.accountLoginId) dirtyAccounts.add(opts.accountLoginId);
+  if (opts.partnerId) dirtyPartners.add(opts.partnerId);
   if (opts.processedRef) dirtyProcessedRefs.add(opts.processedRef);
+  if (opts.eventId) dirtyEvents.add(opts.eventId);
   if (opts.pendingIntentRef) {
     deletedPendingIntents.delete(opts.pendingIntentRef);
     dirtyPendingIntents.add(opts.pendingIntentRef);
@@ -312,9 +391,11 @@ export async function flushLedgerWrites(): Promise<void> {
 
     const usersToWrite = Array.from(dirtyUsers);
     const accountsToWrite = Array.from(dirtyAccounts);
+    const partnersToWrite = Array.from(dirtyPartners);
     const refsToWrite = Array.from(dirtyProcessedRefs);
     const intentsToWrite = Array.from(dirtyPendingIntents);
     const intentsToDelete = Array.from(deletedPendingIntents);
+    const eventsToWrite = Array.from(dirtyEvents);
 
     clearDirtySets();
 
@@ -326,6 +407,13 @@ export async function flushLedgerWrites(): Promise<void> {
       const ref = db.collection(COL_PROPFIRM_ACCOUNTS).doc(loginId);
       const data = stripUndefined(acct);
       ops.push((batch) => batch.set(ref, data));
+    }
+
+    for (const partnerId of partnersToWrite) {
+      const partner = store.partners[partnerId];
+      if (!partner) continue;
+      const ref = db.collection(COL_PARTNERS).doc(partnerId);
+      ops.push((batch) => batch.set(ref, stripUndefined(partner)));
     }
 
     for (const uid of usersToWrite) {
@@ -359,6 +447,13 @@ export async function flushLedgerWrites(): Promise<void> {
       ops.push((batch) => batch.delete(ref));
     }
 
+    for (const evId of eventsToWrite) {
+      const ev = store.tradeEvents.find((e) => e.id === evId);
+      if (!ev) continue;
+      const ref = db.collection(COL_TRADE_EVENTS).doc(evId);
+      ops.push((batch) => batch.set(ref, stripUndefined(ev)));
+    }
+
     try {
       for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
         const chunk = ops.slice(i, i + MAX_BATCH_OPS);
@@ -370,9 +465,11 @@ export async function flushLedgerWrites(): Promise<void> {
       // Re-queue failed IDs so the next flush retries safely
       for (const uid of usersToWrite) dirtyUsers.add(uid);
       for (const loginId of accountsToWrite) dirtyAccounts.add(loginId);
+      for (const partnerId of partnersToWrite) dirtyPartners.add(partnerId);
       for (const rawRef of refsToWrite) dirtyProcessedRefs.add(rawRef);
       for (const rawRef of intentsToWrite) dirtyPendingIntents.add(rawRef);
       for (const rawRef of intentsToDelete) deletedPendingIntents.add(rawRef);
+      for (const evId of eventsToWrite) dirtyEvents.add(evId);
       throw err;
     }
   };
@@ -410,11 +507,13 @@ export async function initLedgerStore(): Promise<StorageMode> {
       );
     }
 
-    const [accountsSnap, ledgersSnap, refsSnap, intentsSnap] = await Promise.all([
+    const [accountsSnap, partnersSnap, ledgersSnap, refsSnap, intentsSnap, eventsSnap] = await Promise.all([
       db.collection(COL_PROPFIRM_ACCOUNTS).get(),
+      db.collection(COL_PARTNERS).get(),
       db.collection(COL_LEDGERS).get(),
       db.collection(COL_PROCESSED_REFS).get(),
       db.collection(COL_PENDING_INTENTS).get(),
+      db.collection(COL_TRADE_EVENTS).orderBy('createdAt', 'desc').limit(MAX_TRADE_EVENTS_KEPT).get(),
     ]);
 
     const hydrated: StoreShape = structuredClone(DEFAULT_STORE);
@@ -423,6 +522,13 @@ export async function initLedgerStore(): Promise<StorageMode> {
       const data = doc.data() as IssuedPropAccount;
       if (data && typeof data.loginId === 'string') {
         hydrated.issuedAccounts[data.loginId.toUpperCase()] = data;
+      }
+    }
+
+    for (const doc of partnersSnap.docs) {
+      const data = doc.data() as PropFirmPartner;
+      if (data && typeof data.id === 'string') {
+        hydrated.partners[data.id] = data;
       }
     }
 
@@ -448,6 +554,13 @@ export async function initLedgerStore(): Promise<StorageMode> {
       const data = doc.data() as PendingPaystackIntent;
       if (typeof data?.reference === 'string' && data.reference) {
         hydrated.pendingIntents[data.reference] = data;
+      }
+    }
+
+    for (const doc of eventsSnap.docs) {
+      const data = doc.data() as TradeMirrorEvent;
+      if (data && typeof data.id === 'string') {
+        hydrated.tradeEvents.push(data);
       }
     }
 
@@ -903,6 +1016,39 @@ export function getPropFirmStatus(user: UserLedger, currentEquityUsd: number) {
   };
 }
 
+function queueAutoMirrorEventForTrade(
+  user: UserLedger,
+  tr: ServerDemoTrade,
+  action: TradeMirrorEventAction,
+  exitPrice: number | null,
+  pnlUsd: number | null,
+  closeReason: 'MANUAL' | 'SL' | 'TP' | 'STOP_OUT' | null,
+): void {
+  const durationSec =
+    closeReason && tr.createdAt
+      ? Math.max(0, Math.floor((Date.now() - Date.parse(tr.createdAt)) / 1000))
+      : null;
+  const ev = recordTradeMirrorEvent({
+    action,
+    accountId: user.uid,
+    loginId: user.loginId || 'DEMO',
+    traderName: user.displayName || 'Trader',
+    symbol: tr.symbol,
+    side: tr.side,
+    orderType: tr.orderType || 'MARKET',
+    lotSize: tr.lotSize,
+    entryPrice: tr.entryPrice,
+    exitPrice,
+    stopLoss: tr.stopLoss,
+    takeProfit: tr.takeProfit,
+    pnlUsd,
+    durationSec,
+    closeReason,
+    flaggedShortHold: durationSec !== null && durationSec < MIN_TRADE_HOLD_SECONDS,
+  });
+  pendingAutoMirrorEvents.push(ev);
+}
+
 function liquidateAllOpenPositions(
   user: UserLedger,
   quoteMap: Record<string, { bid: number; ask: number; price: number }>,
@@ -925,6 +1071,7 @@ function liquidateAllOpenPositions(
     tr.closeReason = reason;
     tr.closedAt = nowIso;
     user.demoBalanceUsd = Number(Math.max(0, user.demoBalanceUsd + tr.pnlUsd).toFixed(2));
+    queueAutoMirrorEventForTrade(user, tr, 'CLOSE_AUTO', exitPx, tr.pnlUsd, reason);
   }
 }
 
@@ -980,9 +1127,11 @@ export function evaluateMarketTriggers(
         if (user.demoBalanceUsd - usedMargin >= reqMargin) {
           tr.status = 'open';
           tr.entryPrice = fillPrice;
+          tr.createdAt = new Date().toISOString();
           if (!user.tradingDays!.includes(today)) {
             user.tradingDays!.push(today);
           }
+          queueAutoMirrorEventForTrade(user, tr, 'PENDING_TRIGGERED', null, null, null);
           userMutated = true;
         }
       }
@@ -1037,6 +1186,7 @@ export function evaluateMarketTriggers(
           equity: user.demoBalanceUsd,
         });
         if (user.equityCurve!.length > 40) user.equityCurve = user.equityCurve!.slice(-40);
+        queueAutoMirrorEventForTrade(user, tr, 'CLOSE_AUTO', exitPx, tr.pnlUsd, reason);
         userMutated = true;
       }
     }
@@ -1160,43 +1310,57 @@ const PHASE_RANK: Record<ServerChallengePhase, number> = {
 
 export function getServerCompetitionStandings(
   liveQuotes: Record<string, { bid: number; ask: number; price: number }>,
+  filterPartnerId?: string | null,
 ) {
   const store = ensureStore();
-  const entries = Object.values(store.users).map((u) => {
-    ensurePropFirmDefaults(u);
-    const size = u.challengeAccountSize || 10000;
-    const phase = u.challengePhase || 'PHASE_1';
-    let floating = 0;
-    let closedWins = 0;
-    let closedCount = 0;
-    for (const t of u.demoTrades) {
-      if (t.status === 'open') {
-        const q = liveQuotes[t.symbol];
-        const px = q ? (t.side === 'BUY' ? q.bid : q.ask) : t.entryPrice;
-        floating += computeTradePnlUsd(t.symbol, t.side, t.lotSize, t.entryPrice, px);
-      } else if (t.status === 'closed') {
-        closedCount += 1;
-        if (t.pnlUsd > 0) closedWins += 1;
+  const cleanFilter =
+    typeof filterPartnerId === 'string' && filterPartnerId.trim() && filterPartnerId !== 'all'
+      ? filterPartnerId.trim()
+      : null;
+
+  const entries = Object.values(store.users)
+    .filter((u) => {
+      if (!cleanFilter) return true;
+      const pid = u.partnerId || DEFAULT_PARTNER_ID;
+      return pid === cleanFilter;
+    })
+    .map((u) => {
+      ensurePropFirmDefaults(u);
+      const size = u.challengeAccountSize || 10000;
+      const phase = u.challengePhase || 'PHASE_1';
+      let floating = 0;
+      let closedWins = 0;
+      let closedCount = 0;
+      for (const t of u.demoTrades) {
+        if (t.status === 'open') {
+          const q = liveQuotes[t.symbol];
+          const px = q ? (t.side === 'BUY' ? q.bid : q.ask) : t.entryPrice;
+          floating += computeTradePnlUsd(t.symbol, t.side, t.lotSize, t.entryPrice, px);
+        } else if (t.status === 'closed') {
+          closedCount += 1;
+          if (t.pnlUsd > 0) closedWins += 1;
+        }
       }
-    }
-    const equityUsd = Number((u.demoBalanceUsd + floating).toFixed(2));
-    const profitPct = Number((((equityUsd - size) / size) * 100).toFixed(2));
-    const winRate = closedCount > 0 ? Math.round((closedWins / closedCount) * 100) : 0;
-    return {
-      userId: u.uid,
-      displayName: u.displayName || 'Trader',
-      equityUsd,
-      profitPct,
-      winRate,
-      tradesCount: u.demoTrades.filter(
-        (t) => t.status === 'open' || t.status === 'closed',
-      ).length,
-      tradingDaysCount: u.tradingDays?.length || 0,
-      challengeAccountSize: size,
-      challengePhase: phase,
-      isVIP: u.isVIP,
-    };
-  });
+      const equityUsd = Number((u.demoBalanceUsd + floating).toFixed(2));
+      const profitPct = Number((((equityUsd - size) / size) * 100).toFixed(2));
+      const winRate = closedCount > 0 ? Math.round((closedWins / closedCount) * 100) : 0;
+      return {
+        userId: u.uid,
+        displayName: u.displayName || 'Trader',
+        equityUsd,
+        profitPct,
+        winRate,
+        tradesCount: u.demoTrades.filter(
+          (t) => t.status === 'open' || t.status === 'closed',
+        ).length,
+        tradingDaysCount: u.tradingDays?.length || 0,
+        challengeAccountSize: size,
+        challengePhase: phase,
+        partnerId: u.partnerId || DEFAULT_PARTNER_ID,
+        partnerName: u.partnerName || DEFAULT_PARTNER_NAME,
+        isVIP: u.isVIP,
+      };
+    });
 
   entries.sort((a, b) => {
     const rankDiff = (PHASE_RANK[b.challengePhase] || 0) - (PHASE_RANK[a.challengePhase] || 0);
@@ -1233,13 +1397,25 @@ function hashPasswordScrypt(password: string, salt: string): string {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
 
-function generateLoginId(existing: Record<string, IssuedPropAccount>): string {
+function normalizeLoginPrefix(raw?: string): string {
+  const cleaned = (raw || 'UFX')
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '')
+    .slice(0, 5);
+  return cleaned.length >= 2 ? cleaned : 'UFX';
+}
+
+function generateLoginId(
+  existing: Record<string, IssuedPropAccount>,
+  prefixRaw?: string,
+): string {
+  const prefix = normalizeLoginPrefix(prefixRaw);
   for (let i = 0; i < 20; i += 1) {
     const digits = crypto.randomInt(100000, 999999);
-    const id = `UFX-${digits}`;
+    const id = `${prefix}-${digits}`;
     if (!existing[id]) return id;
   }
-  return `UFX-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  return `${prefix}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
 }
 
 function generateStrongPassword(): string {
@@ -1256,6 +1432,9 @@ export interface IssuePropAccountInput {
   traderName?: string;
   traderEmail?: string;
   competitionName?: string;
+  partnerId?: string;
+  partnerName?: string;
+  loginPrefix?: string;
   paymentReference?: string | null;
   customPassword?: string;
   rules?: Partial<PropAccountRules>;
@@ -1320,7 +1499,7 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     ),
   };
 
-  const loginId = generateLoginId(store.issuedAccounts);
+  const loginId = generateLoginId(store.issuedAccounts, input.loginPrefix);
   const plainPassword =
     typeof input.customPassword === 'string' && input.customPassword.trim().length >= 6
       ? input.customPassword.trim().slice(0, 64)
@@ -1336,6 +1515,9 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
   const competitionName =
     (input.competitionName || 'Usy FX Competition').trim().slice(0, 80) ||
     'Usy FX Competition';
+  const partnerId = (input.partnerId || DEFAULT_PARTNER_ID).trim().slice(0, 64) || DEFAULT_PARTNER_ID;
+  const partnerName =
+    (input.partnerName || DEFAULT_PARTNER_NAME).trim().slice(0, 64) || DEFAULT_PARTNER_NAME;
 
   const issued: IssuedPropAccount = {
     accountId,
@@ -1345,9 +1527,12 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     traderName,
     traderEmail,
     competitionName,
+    partnerId,
+    partnerName,
     accountSize: safeSize,
     paymentReference: cleanRef,
     status: 'active',
+    isMirrored: false,
     createdAt: nowIso,
     lastLoginAt: null,
     rules,
@@ -1364,6 +1549,8 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     leverage: 100,
     loginId,
     competitionName,
+    partnerId,
+    partnerName,
     isPropAccount: true,
     propRules: rules,
     challengeAccountSize: safeSize,
@@ -1456,6 +1643,8 @@ export function listIssuedPropFirmAccounts(
         traderName: a.traderName,
         traderEmail: a.traderEmail,
         competitionName: a.competitionName,
+        partnerId: a.partnerId || DEFAULT_PARTNER_ID,
+        partnerName: a.partnerName || DEFAULT_PARTNER_NAME,
         accountSize: a.accountSize,
         phase: ledger?.challengePhase || 'PHASE_1',
         status: a.status,
@@ -1464,6 +1653,7 @@ export function listIssuedPropFirmAccounts(
         paymentReference: a.paymentReference,
         createdAt: a.createdAt,
         lastLoginAt: a.lastLoginAt,
+        isMirrored: Boolean(a.isMirrored),
         rules: a.rules,
       };
     });
@@ -1503,3 +1693,266 @@ export function updateIssuedPropFirmAccountStatus(
   markDirty({ accountLoginId: key });
   return { ok: true };
 }
+
+export function setIssuedPropFirmAccountMirrored(
+  loginIdRaw: string,
+  isMirrored: boolean,
+): { ok: true; account: IssuedPropAccount } | { ok: false; error: string } {
+  const store = ensureStore();
+  const key = loginIdRaw.trim().toUpperCase();
+  const acct = store.issuedAccounts[key];
+  if (!acct) {
+    return { ok: false, error: 'Account not found.' };
+  }
+  acct.isMirrored = Boolean(isMirrored);
+  markDirty({ accountLoginId: key });
+  return { ok: true, account: acct };
+}
+
+export function recordTradeMirrorEvent(input: {
+  action: TradeMirrorEventAction;
+  accountId: string;
+  loginId?: string;
+  traderName?: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'MARKET' | 'BUY_LIMIT' | 'SELL_LIMIT' | 'BUY_STOP' | 'SELL_STOP';
+  lotSize: number;
+  entryPrice: number;
+  exitPrice?: number | null;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  pnlUsd?: number | null;
+  durationSec?: number | null;
+  closeReason?: 'MANUAL' | 'SL' | 'TP' | 'STOP_OUT' | null;
+  flaggedShortHold?: boolean;
+}): TradeMirrorEvent {
+  const store = ensureStore();
+  const propAcct = getIssuedPropFirmAccountById(input.accountId);
+  const ev: TradeMirrorEvent = {
+    id: crypto.randomUUID(),
+    action: input.action,
+    accountId: input.accountId,
+    loginId: propAcct?.loginId || input.loginId || 'DEMO',
+    traderName: propAcct?.traderName || input.traderName || 'Trader',
+    partnerId: propAcct?.partnerId || DEFAULT_PARTNER_ID,
+    partnerName: propAcct?.partnerName || DEFAULT_PARTNER_NAME,
+    symbol: input.symbol,
+    side: input.side,
+    orderType: input.orderType,
+    lotSize: Number(input.lotSize.toFixed(2)),
+    entryPrice: input.entryPrice,
+    exitPrice: input.exitPrice ?? null,
+    stopLoss: input.stopLoss ?? null,
+    takeProfit: input.takeProfit ?? null,
+    pnlUsd: input.pnlUsd ?? null,
+    durationSec: input.durationSec ?? null,
+    closeReason: input.closeReason ?? null,
+    isMirrored: Boolean(propAcct?.isMirrored),
+    flaggedShortHold: Boolean(input.flaggedShortHold),
+    telegramSent: false,
+    createdAt: new Date().toISOString(),
+  };
+
+  store.tradeEvents.unshift(ev);
+  if (store.tradeEvents.length > MAX_TRADE_EVENTS_KEPT) {
+    store.tradeEvents = store.tradeEvents.slice(0, MAX_TRADE_EVENTS_KEPT);
+  }
+  markDirty({ eventId: ev.id });
+  return ev;
+}
+
+export function listTradeMirrorEvents(
+  limitCount = 100,
+  onlyMirrored = false,
+  filterPartnerId?: string | null,
+): TradeMirrorEvent[] {
+  const store = ensureStore();
+  const safeLimit = Math.min(MAX_TRADE_EVENTS_KEPT, Math.max(1, Number(limitCount) || 100));
+  const cleanPartner =
+    typeof filterPartnerId === 'string' && filterPartnerId.trim() && filterPartnerId !== 'all'
+      ? filterPartnerId.trim()
+      : null;
+  let list = store.tradeEvents;
+  if (onlyMirrored) {
+    list = list.filter((e) => e.isMirrored);
+  }
+  if (cleanPartner) {
+    list = list.filter((e) => (e.partnerId || DEFAULT_PARTNER_ID) === cleanPartner);
+  }
+  return list.slice(0, safeLimit);
+}
+
+export function markTradeEventTelegramSent(eventId: string): void {
+  const store = ensureStore();
+  const ev = store.tradeEvents.find((e) => e.id === eventId);
+  if (!ev) return;
+  ev.telegramSent = true;
+  markDirty({ eventId: ev.id });
+}
+
+export function drainAutoMirrorEvents(): TradeMirrorEvent[] {
+  if (pendingAutoMirrorEvents.length === 0) return [];
+  const drained = pendingAutoMirrorEvents;
+  pendingAutoMirrorEvents = [];
+  return drained;
+}
+
+// ---------- Multi-Partner Prop Firm App Management ----------
+
+function hashPartnerSecret(secret: string): string {
+  return crypto.createHash('sha256').update(secret).digest('hex');
+}
+
+function generatePartnerSecret(): string {
+  return `ufx_live_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+function slugifyPartnerName(name: string): string {
+  return (
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32) || 'partner'
+  );
+}
+
+export function createPropFirmPartner(input: {
+  name: string;
+  loginPrefix?: string;
+  defaultCompetitionName?: string;
+}):
+  | { ok: true; partner: PropFirmPartner; apiSecret: string }
+  | { ok: false; error: string } {
+  const store = ensureStore();
+  const cleanName = (input.name || '').trim().slice(0, 60);
+  if (cleanName.length < 2) {
+    return { ok: false, error: 'Partner brand name must be at least 2 characters.' };
+  }
+  const slug = slugifyPartnerName(cleanName);
+  const loginPrefix = normalizeLoginPrefix(input.loginPrefix || cleanName.slice(0, 3));
+  const id = `${slug}_${crypto.randomBytes(3).toString('hex')}`;
+  const apiSecret = generatePartnerSecret();
+  const secretHash = hashPartnerSecret(apiSecret);
+  const secretPreview = apiSecret.slice(-4);
+  const defaultCompetitionName =
+    (input.defaultCompetitionName || `${cleanName} Challenge`).trim().slice(0, 80) ||
+    `${cleanName} Challenge`;
+
+  const partner: PropFirmPartner = {
+    id,
+    name: cleanName,
+    slug,
+    loginPrefix,
+    secretHash,
+    secretPreview,
+    status: 'active',
+    defaultCompetitionName,
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+  };
+
+  store.partners[id] = partner;
+  markDirty({ partnerId: id });
+  return { ok: true, partner, apiSecret };
+}
+
+export function rotatePropFirmPartnerSecret(
+  partnerIdRaw: string,
+):
+  | { ok: true; partner: PropFirmPartner; apiSecret: string }
+  | { ok: false; error: string } {
+  const store = ensureStore();
+  const partner = store.partners[partnerIdRaw.trim()];
+  if (!partner) {
+    return { ok: false, error: 'Partner app not found.' };
+  }
+  const apiSecret = generatePartnerSecret();
+  partner.secretHash = hashPartnerSecret(apiSecret);
+  partner.secretPreview = apiSecret.slice(-4);
+  partner.status = 'active';
+  markDirty({ partnerId: partner.id });
+  return { ok: true, partner, apiSecret };
+}
+
+export function setPropFirmPartnerStatus(
+  partnerIdRaw: string,
+  status: 'active' | 'revoked',
+): { ok: true; partner: PropFirmPartner } | { ok: false; error: string } {
+  const store = ensureStore();
+  const partner = store.partners[partnerIdRaw.trim()];
+  if (!partner) {
+    return { ok: false, error: 'Partner app not found.' };
+  }
+  partner.status = status;
+  markDirty({ partnerId: partner.id });
+  return { ok: true, partner };
+}
+
+export function authenticatePropFirmPartnerSecret(
+  providedSecret: string,
+): PropFirmPartner | null {
+  const clean = providedSecret.trim();
+  if (!clean) return null;
+  const store = ensureStore();
+  const candidateBuf = Buffer.from(hashPartnerSecret(clean), 'hex');
+  for (const partner of Object.values(store.partners)) {
+    if (partner.status !== 'active') continue;
+    const storedBuf = Buffer.from(partner.secretHash, 'hex');
+    if (
+      candidateBuf.length === storedBuf.length &&
+      crypto.timingSafeEqual(candidateBuf, storedBuf)
+    ) {
+      partner.lastUsedAt = new Date().toISOString();
+      markDirty({ partnerId: partner.id });
+      return partner;
+    }
+  }
+  return null;
+}
+
+export function hasAnyActivePartner(): boolean {
+  const store = ensureStore();
+  return Object.values(store.partners).some((p) => p.status === 'active');
+}
+
+export function listPropFirmPartners() {
+  const store = ensureStore();
+  const counts: Record<string, number> = {};
+  for (const acct of Object.values(store.issuedAccounts)) {
+    const pid = acct.partnerId || DEFAULT_PARTNER_ID;
+    counts[pid] = (counts[pid] || 0) + 1;
+  }
+  return Object.values(store.partners)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      slug: p.slug,
+      loginPrefix: p.loginPrefix,
+      secretPreview: p.secretPreview,
+      status: p.status,
+      defaultCompetitionName: p.defaultCompetitionName,
+      accountsCount: counts[p.id] || 0,
+      createdAt: p.createdAt,
+      lastUsedAt: p.lastUsedAt,
+    }));
+}
+
+export function listPartnerFilterOptions(): Array<{ id: string; name: string }> {
+  const store = ensureStore();
+  const map = new Map<string, string>();
+  map.set(DEFAULT_PARTNER_ID, DEFAULT_PARTNER_NAME);
+  for (const p of Object.values(store.partners)) {
+    map.set(p.id, p.name);
+  }
+  for (const acct of Object.values(store.issuedAccounts)) {
+    const pid = acct.partnerId || DEFAULT_PARTNER_ID;
+    if (!map.has(pid)) {
+      map.set(pid, acct.partnerName || pid);
+    }
+  }
+  return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+}
+

@@ -43,6 +43,8 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
           traderName: string;
           accountSize: number;
           competitionName: string;
+          partnerId?: string;
+          partnerName?: string;
         };
       };
       if (!res.ok || !data.token || !data.account) {
@@ -60,6 +62,8 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
         traderName: data.account.traderName,
         accountSize: data.account.accountSize,
         competitionName: data.account.competitionName,
+        partnerId: data.account.partnerId,
+        partnerName: data.account.partnerName,
       });
     } catch {
       setError(
@@ -110,7 +114,7 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
         <form onSubmit={handleSubmit} className="space-y-3">
           <label className="block space-y-1">
             <span className="text-xs font-semibold text-zinc-300">
-              {lang === 'ha' ? 'Login ID (misali UFX-482910)' : 'Login ID (e.g. UFX-482910)'}
+              {lang === 'ha' ? 'Login ID (misali UFX-482910 ko APX-482910)' : 'Login ID (e.g. UFX-482910 or APX-482910)'}
             </span>
             <input
               type="text"
@@ -118,7 +122,7 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
               autoComplete="username"
               value={loginId}
               onChange={(e) => setLoginId(e.target.value)}
-              placeholder="UFX-123456"
+              placeholder="UFX-123456 / APX-123456"
               className="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-black px-3.5 text-sm font-mono uppercase tracking-wide text-white placeholder:text-zinc-600 focus:border-[#089981] focus:outline-none"
             />
           </label>

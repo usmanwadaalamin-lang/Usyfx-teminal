@@ -151,6 +151,13 @@ export const TradingChartTab: React.FC<Props> = ({
   const [takeProfit, setTakeProfit] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!account?.openTrades?.length) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [account?.openTrades?.length]);
 
   useEffect(() => {
     setCountdown(formatCountdown(timeframe));
@@ -511,7 +518,12 @@ export const TradingChartTab: React.FC<Props> = ({
         </div>
 
         {feedback && (
-          <p className={`mt-1 text-[11px] text-center truncate ${feedback.type === 'ok' ? 'text-[#089981]' : 'text-[#F23645]'}`}>
+          <p
+            onClick={() => setFeedback(null)}
+            className={`mt-1 text-[11px] text-center leading-snug cursor-pointer ${
+              feedback.type === 'ok' ? 'text-[#089981]' : 'text-amber-300'
+            }`}
+          >
             {feedback.text}
           </p>
         )}
@@ -579,13 +591,45 @@ export const TradingChartTab: React.FC<Props> = ({
                       {lang === 'ha' ? 'Layin MT5' : 'Lines'}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void onCloseTrade(tr.id)}
-                    className="min-h-[26px] px-2 rounded-md bg-zinc-900 border border-zinc-700 text-[10px] font-bold text-white hover:bg-zinc-800 whitespace-nowrap"
-                  >
-                    {t.closeTrade}
-                  </button>
+                  {(() => {
+                    const openedMs = Date.parse(tr.createdAt);
+                    const heldSec = Number.isFinite(openedMs) ? Math.max(0, Math.floor((nowMs - openedMs) / 1000)) : 180;
+                    const rem = Math.max(0, 180 - heldSec);
+                    const remLabel = rem >= 60 ? `${Math.floor(rem / 60)}m ${rem % 60}s` : `${rem}s`;
+                    return (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setFeedback(null);
+                          try {
+                            await onCloseTrade(tr.id);
+                          } catch (err) {
+                            setFeedback({
+                              type: 'err',
+                              text:
+                                err instanceof Error
+                                  ? err.message
+                                  : lang === 'ha'
+                                    ? 'Ba za a iya rufe ciniki yanzu ba.'
+                                    : 'Unable to close trade right now.',
+                            });
+                          }
+                        }}
+                        className={`min-h-[26px] px-2 rounded-md border text-[10px] font-bold whitespace-nowrap ${
+                          rem > 0
+                            ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                            : 'bg-zinc-900 border-zinc-700 text-white hover:bg-zinc-800'
+                        }`}
+                        title={
+                          rem > 0
+                            ? `3-minute minimum trade hold rule (${remLabel} remaining)`
+                            : t.closeTrade
+                        }
+                      >
+                        {rem > 0 ? remLabel : t.closeTrade}
+                      </button>
+                    );
+                  })()}
                 </div>
               </div>
             );

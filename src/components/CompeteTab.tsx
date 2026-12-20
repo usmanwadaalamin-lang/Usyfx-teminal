@@ -13,12 +13,21 @@ import {
   X,
 } from 'lucide-react';
 import { DISCLAIMER_TEXT, Lang, UI_COPY } from '../lib/i18n';
-import { AccountSummary, CompetitionStanding, DemoTradeItem, PropSessionState } from '../types';
+import {
+  AccountSummary,
+  CompetitionStanding,
+  DemoTradeItem,
+  PartnerFilterOption,
+  PropSessionState,
+} from '../types';
 
 interface Props {
   lang: Lang;
   account: AccountSummary | null;
   standings: CompetitionStanding[];
+  partners?: PartnerFilterOption[];
+  selectedPartnerId?: string;
+  onSelectPartner?: (partnerId: string) => void;
   isSignedIn: boolean;
   onSignIn: () => void;
   onCloseTrade: (tradeId: string) => Promise<void>;
@@ -75,6 +84,9 @@ export const CompeteTab: React.FC<Props> = ({
   lang,
   account,
   standings,
+  partners = [],
+  selectedPartnerId = 'all',
+  onSelectPartner,
   isSignedIn,
   onSignIn,
   onCloseTrade,
@@ -97,6 +109,14 @@ export const CompeteTab: React.FC<Props> = ({
   const [editTP, setEditTP] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [closeError, setCloseError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  React.useEffect(() => {
+    if (!account?.openTrades?.length) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [account?.openTrades?.length]);
 
   const pf = account?.propFirm;
   const accountSize = pf?.accountSize ?? 10000;
@@ -459,6 +479,18 @@ export const CompeteTab: React.FC<Props> = ({
       {/* Open Positions */}
       {subTab === 'open' && (
         <div className="space-y-2">
+          {closeError && (
+            <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-center justify-between gap-2">
+              <span>{closeError}</span>
+              <button
+                type="button"
+                onClick={() => setCloseError(null)}
+                className="text-[10px] font-bold text-amber-300 hover:text-white shrink-0"
+              >
+                OK
+              </button>
+            </div>
+          )}
           {!account || account.openTrades.length === 0 ? (
             <div className="rounded-2xl border border-zinc-800 bg-[#0A0D12] p-6 text-center space-y-3">
               <p className="text-sm text-zinc-400">{t.noPositions}</p>
@@ -517,13 +549,43 @@ export const CompeteTab: React.FC<Props> = ({
                     >
                       SL/TP
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void onCloseTrade(tr.id)}
-                      className="min-h-[38px] px-3 rounded-lg bg-zinc-800 text-xs font-semibold text-white hover:bg-zinc-700 transition"
-                    >
-                      {t.closeTrade}
-                    </button>
+                    {(() => {
+                      const openedMs = Date.parse(tr.createdAt);
+                      const heldSec = Number.isFinite(openedMs) ? Math.max(0, Math.floor((nowMs - openedMs) / 1000)) : 180;
+                      const rem = Math.max(0, 180 - heldSec);
+                      const remLabel = rem >= 60 ? `${Math.floor(rem / 60)}m ${rem % 60}s` : `${rem}s`;
+                      return (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setCloseError(null);
+                            try {
+                              await onCloseTrade(tr.id);
+                            } catch (err) {
+                              setCloseError(
+                                err instanceof Error
+                                  ? err.message
+                                  : lang === 'ha'
+                                    ? 'Ba za a iya rufe ciniki yanzu ba.'
+                                    : 'Unable to close trade right now.',
+                              );
+                            }
+                          }}
+                          className={`min-h-[38px] px-3 rounded-lg text-xs font-semibold transition ${
+                            rem > 0
+                              ? 'bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                              : 'bg-zinc-800 text-white hover:bg-zinc-700'
+                          }`}
+                          title={
+                            rem > 0
+                              ? `3-minute minimum trade hold rule (${remLabel} remaining)`
+                              : t.closeTrade
+                          }
+                        >
+                          {rem > 0 ? remLabel : t.closeTrade}
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
               );
@@ -573,6 +635,35 @@ export const CompeteTab: React.FC<Props> = ({
       {/* Prop Firm Hall of Fame Leaderboard */}
       {subTab === 'leaderboard' && (
         <div className="space-y-2">
+          {partners.length > 1 && onSelectPartner && (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              <button
+                type="button"
+                onClick={() => onSelectPartner('all')}
+                className={`min-h-[32px] px-3 rounded-lg border text-[11px] font-semibold whitespace-nowrap shrink-0 transition ${
+                  selectedPartnerId === 'all'
+                    ? 'bg-[#089981] border-[#089981] text-white'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+                }`}
+              >
+                {lang === 'ha' ? 'Duka Apps' : 'All Brands'}
+              </button>
+              {partners.map((pt) => (
+                <button
+                  key={pt.id}
+                  type="button"
+                  onClick={() => onSelectPartner(pt.id)}
+                  className={`min-h-[32px] px-3 rounded-lg border text-[11px] font-semibold whitespace-nowrap shrink-0 transition ${
+                    selectedPartnerId === pt.id
+                      ? 'bg-[#089981] border-[#089981] text-white'
+                      : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+                  }`}
+                >
+                  {pt.name}
+                </button>
+              ))}
+            </div>
+          )}
           {standings.length === 0 ? (
             <p className="text-sm text-zinc-400 py-6 text-center">
               {lang === 'ha'
@@ -618,9 +709,10 @@ export const CompeteTab: React.FC<Props> = ({
                           {p === 'FUNDED' ? 'FUNDED' : p === 'PHASE_2' ? 'P2' : p === 'BREACHED' ? 'OUT' : 'P1'}
                         </span>
                       </p>
-                      <p className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                      <p className="text-[11px] text-zinc-400 font-mono tabular-nums truncate">
                         ${((entry.challengeAccountSize ?? 10000) / 1000).toFixed(0)}k · Win {entry.winRate}% ·{' '}
                         {entry.tradingDaysCount ?? 0}d
+                        {entry.partnerName && partners.length > 1 ? ` · ${entry.partnerName}` : ''}
                       </p>
                     </div>
                   </div>

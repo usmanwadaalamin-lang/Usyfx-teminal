@@ -7,11 +7,18 @@ import path from 'path';
 import crypto from 'crypto';
 import { getAdminAuth } from './server/firebaseAdmin.ts';
 import {
+  DEFAULT_PARTNER_ID,
+  DEFAULT_PARTNER_NAME,
+  MIN_TRADE_HOLD_SECONDS,
+  type TradeMirrorEvent,
   addDemoTrade,
+  authenticatePropFirmPartnerSecret,
   cancelPendingTrade,
   closeDemoTrade,
   computeRequiredMarginUsd,
   computeTradePnlUsd,
+  createPropFirmPartner,
+  drainAutoMirrorEvents,
   evaluateMarketTriggers,
   findIssuedAccountByPaymentRefFromFirestore,
   flushLedgerWrites,
@@ -20,18 +27,55 @@ import {
   getPropFirmStatus,
   getServerCompetitionStandings,
   getStorageStatus,
+  hasAnyActivePartner,
   initLedgerStore,
   issuePropFirmAccount,
   listIssuedPropFirmAccounts,
+  listPartnerFilterOptions,
+  listPropFirmPartners,
+  listTradeMirrorEvents,
+  markTradeEventTelegramSent,
   modifyDemoTradeLevels,
+  recordTradeMirrorEvent,
   refreshIssuedAccountFromFirestore,
   resetDemoAccount,
+  rotatePropFirmPartnerSecret,
   setAccountLeverage,
+  setIssuedPropFirmAccountMirrored,
+  setPropFirmPartnerStatus,
   startPropFirmChallenge,
   updateIssuedPropFirmAccountStatus,
   verifyPropFirmCredentials,
 } from './server/ledgerStore.ts';
 import { getLiveMarketQuotes, getSymbolCandles } from './server/marketService.ts';
+import {
+  isTelegramConfigured,
+  sendTelegramRawMessage,
+  sendTelegramTradeAlert,
+} from './server/telegramAlert.ts';
+
+function dispatchTelegramIfMirrored(ev: TradeMirrorEvent): void {
+  if (!ev.isMirrored || !isTelegramConfigured()) return;
+  void sendTelegramTradeAlert(ev)
+    .then((result) => {
+      if (result.sent) {
+        markTradeEventTelegramSent(ev.id);
+        void flushLedgerWrites().catch((err) => {
+          console.error('Failed to persist telegramSent flag:', err);
+        });
+      }
+    })
+    .catch((err) => {
+      console.error('Telegram dispatch error:', err);
+    });
+}
+
+function flushAutoMirrorEvents(): void {
+  const events = drainAutoMirrorEvents();
+  for (const ev of events) {
+    dispatchTelegramIfMirrored(ev);
+  }
+}
 
 const ADMIN_EMAIL = 'usmanwadaalamin@gmail.com';
 const CONFIGURED_SESSION_SECRET = (process.env.PROPFIRM_SESSION_SECRET || '').trim();
@@ -167,7 +211,11 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     };
     next();
   } catch (err) {
-    console.error('Firebase token verification failed:', err);
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : 'unknown';
+    console.error(`Firebase token verification failed (code=${code})`);
     res.status(401).json({ error: 'Invalid or expired session. Please sign in again.' });
   }
 }
@@ -221,6 +269,7 @@ async function startServer() {
         quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
       );
       evaluateMarketTriggers(qMap);
+      flushAutoMirrorEvents();
       res.json({ quotes, timestamp: Date.now() });
     } catch (err) {
       console.error('Market quotes error:', err);
@@ -249,6 +298,7 @@ async function startServer() {
         quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
       );
       evaluateMarketTriggers(qMap);
+      flushAutoMirrorEvents();
 
       const ledger = getOrCreateUserLedger(user.uid, user.name, user.email);
       const quoteMap = Object.fromEntries(quotes.map((q) => [q.symbol, q]));
@@ -423,8 +473,23 @@ async function startServer() {
       user.email,
     );
 
+    const mirrorEvent = recordTradeMirrorEvent({
+      action: isPending ? 'PENDING_PLACED' : 'OPEN_MARKET',
+      accountId: user.uid,
+      loginId: user.isPropAccount ? user.loginId : 'DEMO',
+      traderName: user.name,
+      symbol: trade.symbol,
+      side: trade.side,
+      orderType: trade.orderType || effectiveOrderType,
+      lotSize: trade.lotSize,
+      entryPrice: trade.entryPrice,
+      stopLoss: trade.stopLoss,
+      takeProfit: trade.takeProfit,
+    });
+
     try {
       await flushLedgerWrites();
+      dispatchTelegramIfMirrored(mirrorEvent);
       res.json({ trade });
     } catch (err) {
       console.error('Failed to persist trade:', err);
@@ -485,8 +550,24 @@ async function startServer() {
     }
 
     const updated = modifyDemoTradeLevels(user.uid, tradeId, cleanSL, cleanTP);
+    const mirrorEvent = updated
+      ? recordTradeMirrorEvent({
+          action: 'MODIFY_SLTP',
+          accountId: user.uid,
+          loginId: user.isPropAccount ? user.loginId : 'DEMO',
+          traderName: user.name,
+          symbol: updated.symbol,
+          side: updated.side,
+          orderType: updated.orderType || 'MARKET',
+          lotSize: updated.lotSize,
+          entryPrice: updated.entryPrice,
+          stopLoss: updated.stopLoss,
+          takeProfit: updated.takeProfit,
+        })
+      : null;
     try {
       await flushLedgerWrites();
+      if (mirrorEvent) dispatchTelegramIfMirrored(mirrorEvent);
       res.json({ trade: updated });
     } catch (err) {
       console.error('Failed to persist trade modification:', err);
@@ -501,13 +582,31 @@ async function startServer() {
       res.status(400).json({ error: 'tradeId is required.' });
       return;
     }
+    const ledger = getOrCreateUserLedger(user.uid, user.name, user.email);
+    const pendingSnapshot = ledger.demoTrades.find((t) => t.id === tradeId && t.status === 'pending');
     const ok = cancelPendingTrade(user.uid, tradeId);
     if (!ok) {
       res.status(404).json({ error: 'Pending order not found.' });
       return;
     }
+    const mirrorEvent = pendingSnapshot
+      ? recordTradeMirrorEvent({
+          action: 'CANCEL_PENDING',
+          accountId: user.uid,
+          loginId: user.isPropAccount ? user.loginId : 'DEMO',
+          traderName: user.name,
+          symbol: pendingSnapshot.symbol,
+          side: pendingSnapshot.side,
+          orderType: pendingSnapshot.orderType || 'MARKET',
+          lotSize: pendingSnapshot.lotSize,
+          entryPrice: pendingSnapshot.entryPrice,
+          stopLoss: pendingSnapshot.stopLoss,
+          takeProfit: pendingSnapshot.takeProfit,
+        })
+      : null;
     try {
       await flushLedgerWrites();
+      if (mirrorEvent) dispatchTelegramIfMirrored(mirrorEvent);
       res.json({ ok: true });
     } catch (err) {
       console.error('Failed to persist cancel order:', err);
@@ -542,9 +641,51 @@ async function startServer() {
       return;
     }
 
+    const openedAtMs = Date.parse(existing.createdAt);
+    const heldSec = Number.isFinite(openedAtMs)
+      ? Math.max(0, Math.floor((Date.now() - openedAtMs) / 1000))
+      : MIN_TRADE_HOLD_SECONDS;
+
     const quotes = await getLiveMarketQuotes();
     const quote = quotes.find((q) => q.symbol === existing.symbol);
     const exitPrice = quote ? (existing.side === 'BUY' ? quote.bid : quote.ask) : existing.entryPrice;
+
+    if (heldSec < MIN_TRADE_HOLD_SECONDS) {
+      const remainingSeconds = MIN_TRADE_HOLD_SECONDS - heldSec;
+      const mins = Math.floor(remainingSeconds / 60);
+      const secs = remainingSeconds % 60;
+      const waitLabel = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+      const blockedEvent = recordTradeMirrorEvent({
+        action: 'BLOCKED_SHORT_HOLD',
+        accountId: user.uid,
+        loginId: user.isPropAccount ? user.loginId : 'DEMO',
+        traderName: user.name,
+        symbol: existing.symbol,
+        side: existing.side,
+        orderType: existing.orderType || 'MARKET',
+        lotSize: existing.lotSize,
+        entryPrice: existing.entryPrice,
+        exitPrice,
+        stopLoss: existing.stopLoss,
+        takeProfit: existing.takeProfit,
+        durationSec: heldSec,
+        flaggedShortHold: true,
+      });
+      try {
+        await flushLedgerWrites();
+      } catch (err) {
+        console.error('Failed to persist blocked short-hold event:', err);
+      }
+      dispatchTelegramIfMirrored(blockedEvent);
+      res.status(400).json({
+        error: `Minimum trade duration rule: trades must be held for at least 3 minutes before manual close. Please wait ${waitLabel}.`,
+        code: 'MIN_HOLD_NOT_MET',
+        remainingSeconds,
+        minHoldSeconds: MIN_TRADE_HOLD_SECONDS,
+      });
+      return;
+    }
+
     const pnlUsd = computeTradePnlUsd(
       existing.symbol,
       existing.side,
@@ -553,8 +694,26 @@ async function startServer() {
       exitPrice,
     );
     const closed = closeDemoTrade(user.uid, tradeId, exitPrice, pnlUsd, 'MANUAL');
+    const mirrorEvent = recordTradeMirrorEvent({
+      action: 'CLOSE_MANUAL',
+      accountId: user.uid,
+      loginId: user.isPropAccount ? user.loginId : 'DEMO',
+      traderName: user.name,
+      symbol: existing.symbol,
+      side: existing.side,
+      orderType: existing.orderType || 'MARKET',
+      lotSize: existing.lotSize,
+      entryPrice: existing.entryPrice,
+      exitPrice,
+      stopLoss: existing.stopLoss,
+      takeProfit: existing.takeProfit,
+      pnlUsd,
+      durationSec: heldSec,
+      closeReason: 'MANUAL',
+    });
     try {
       await flushLedgerWrites();
+      dispatchTelegramIfMirrored(mirrorEvent);
       res.json({ trade: closed });
     } catch (err) {
       console.error('Failed to persist closed trade:', err);
@@ -607,10 +766,11 @@ async function startServer() {
 
   // External Registration / Payment App Provisioning Endpoint (Server-to-Server Secret Auth)
   app.post('/api/propfirm/provision', async (req: Request, res: Response) => {
-    const configuredSecret = (process.env.PROPFIRM_API_SECRET || '').trim();
-    if (!configuredSecret) {
+    const configuredMasterSecret = (process.env.PROPFIRM_API_SECRET || '').trim();
+    const anyPartnerConfigured = hasAnyActivePartner();
+    if (!configuredMasterSecret && !anyPartnerConfigured) {
       res.status(503).json({
-        error: 'PROPFIRM_API_SECRET is not configured on this server yet.',
+        error: 'No provisioning secret or active partner app is configured on this server yet.',
       });
       return;
     }
@@ -620,10 +780,29 @@ async function startServer() {
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     const provided = headerSecret || (bearerMatch ? bearerMatch[1].trim() : '');
-    if (!safeSecretEqual(provided, configuredSecret)) {
-      res.status(401).json({ error: 'Invalid provisioning secret.' });
+
+    if (!provided) {
+      res.status(401).json({ error: 'Provisioning secret header (x-propfirm-secret) is required.' });
       return;
     }
+
+    const matchedPartner = authenticatePropFirmPartnerSecret(provided);
+    const matchedMaster =
+      !matchedPartner &&
+      Boolean(configuredMasterSecret) &&
+      safeSecretEqual(provided, configuredMasterSecret);
+
+    if (!matchedPartner && !matchedMaster) {
+      res.status(401).json({ error: 'Invalid or revoked provisioning secret.' });
+      return;
+    }
+
+    const resolvedPartnerId = matchedPartner ? matchedPartner.id : DEFAULT_PARTNER_ID;
+    const resolvedPartnerName = matchedPartner ? matchedPartner.name : DEFAULT_PARTNER_NAME;
+    const resolvedPrefix = matchedPartner ? matchedPartner.loginPrefix : 'UFX';
+    const defaultCompName = matchedPartner
+      ? matchedPartner.defaultCompetitionName
+      : 'Usy FX Competition';
 
     const body = req.body as {
       accountSize?: number;
@@ -657,6 +836,8 @@ async function startServer() {
             password: null,
             accountSize: existingRemote.accountSize,
             competitionName: existingRemote.competitionName,
+            partnerId: existingRemote.partnerId || resolvedPartnerId,
+            partnerName: existingRemote.partnerName || resolvedPartnerName,
             phase: 'PHASE_1',
             rules: existingRemote.rules,
           });
@@ -668,7 +849,10 @@ async function startServer() {
         accountSize: size,
         traderName: body.traderName,
         traderEmail: body.traderEmail,
-        competitionName: body.competitionName,
+        competitionName: body.competitionName || defaultCompName,
+        partnerId: resolvedPartnerId,
+        partnerName: resolvedPartnerName,
+        loginPrefix: resolvedPrefix,
         paymentReference: paymentRef,
         customPassword: body.customPassword,
         rules: {
@@ -689,6 +873,8 @@ async function startServer() {
         password: result.password,
         accountSize: result.account.accountSize,
         competitionName: result.account.competitionName,
+        partnerId: result.account.partnerId || resolvedPartnerId,
+        partnerName: result.account.partnerName || resolvedPartnerName,
         phase: 'PHASE_1',
         rules: result.account.rules,
       });
@@ -745,6 +931,8 @@ async function startServer() {
         traderName: check.account.traderName,
         accountSize: check.account.accountSize,
         competitionName: check.account.competitionName,
+        partnerId: check.account.partnerId || DEFAULT_PARTNER_ID,
+        partnerName: check.account.partnerName || DEFAULT_PARTNER_NAME,
         rules: check.account.rules,
       },
     });
@@ -770,6 +958,7 @@ async function startServer() {
       traderName?: string;
       traderEmail?: string;
       competitionName?: string;
+      partnerId?: string;
       customPassword?: string;
       profitTargetPct?: number;
       phase2TargetPct?: number;
@@ -782,12 +971,21 @@ async function startServer() {
       res.status(400).json({ error: 'Account size must be between $1,000 and $500,000.' });
       return;
     }
+    const partnerList = listPropFirmPartners();
+    const selectedPartner =
+      typeof body.partnerId === 'string' && body.partnerId !== DEFAULT_PARTNER_ID
+        ? partnerList.find((p) => p.id === body.partnerId)
+        : undefined;
     try {
       const result = issuePropFirmAccount({
         accountSize: size,
         traderName: body.traderName,
         traderEmail: body.traderEmail,
-        competitionName: body.competitionName,
+        competitionName:
+          body.competitionName || selectedPartner?.defaultCompetitionName || undefined,
+        partnerId: selectedPartner?.id || DEFAULT_PARTNER_ID,
+        partnerName: selectedPartner?.name || DEFAULT_PARTNER_NAME,
+        loginPrefix: selectedPartner?.loginPrefix || 'UFX',
         customPassword: body.customPassword,
         rules: {
           profitTargetPct: body.profitTargetPct,
@@ -803,6 +1001,8 @@ async function startServer() {
         password: result.password,
         accountSize: result.account.accountSize,
         competitionName: result.account.competitionName,
+        partnerId: result.account.partnerId || DEFAULT_PARTNER_ID,
+        partnerName: result.account.partnerName || DEFAULT_PARTNER_NAME,
         rules: result.account.rules,
       });
     } catch (err) {
@@ -834,15 +1034,168 @@ async function startServer() {
     }
   });
 
-  app.get('/api/competition/leaderboard', requireAuth, async (_req, res) => {
+  app.post('/api/admin/propfirm/mirror', requireAdmin, async (req: AuthedRequest, res) => {
+    const body = req.body as { loginId?: string; isMirrored?: boolean };
+    if (typeof body?.loginId !== 'string' || typeof body?.isMirrored !== 'boolean') {
+      res.status(400).json({ error: 'Valid loginId and boolean isMirrored are required.' });
+      return;
+    }
+    const updated = setIssuedPropFirmAccountMirrored(body.loginId, body.isMirrored);
+    if (!updated.ok) {
+      res.status(404).json({ error: updated.error });
+      return;
+    }
     try {
+      await flushLedgerWrites();
+      res.json({ ok: true, loginId: updated.account.loginId, isMirrored: Boolean(updated.account.isMirrored) });
+    } catch (err) {
+      console.error('Admin mirror toggle persistence error:', err);
+      res.status(503).json({ error: 'Unable to save mirror preference to database.' });
+    }
+  });
+
+  // Admin Console: Multi-Partner Prop Firm Apps (per-app API keys & login prefixes)
+  app.get('/api/admin/partners', requireAdmin, (_req: AuthedRequest, res) => {
+    res.json({
+      partners: listPropFirmPartners(),
+      masterSecretConfigured: Boolean((process.env.PROPFIRM_API_SECRET || '').trim()),
+    });
+  });
+
+  app.post('/api/admin/partners', requireAdmin, async (req: AuthedRequest, res) => {
+    const body = req.body as {
+      name?: string;
+      loginPrefix?: string;
+      defaultCompetitionName?: string;
+    };
+    const created = createPropFirmPartner({
+      name: typeof body?.name === 'string' ? body.name : '',
+      loginPrefix: typeof body?.loginPrefix === 'string' ? body.loginPrefix : undefined,
+      defaultCompetitionName:
+        typeof body?.defaultCompetitionName === 'string'
+          ? body.defaultCompetitionName
+          : undefined,
+    });
+    if (!created.ok) {
+      res.status(400).json({ error: created.error });
+      return;
+    }
+    try {
+      await flushLedgerWrites();
+      res.status(201).json({
+        ok: true,
+        apiSecret: created.apiSecret,
+        partner: {
+          id: created.partner.id,
+          name: created.partner.name,
+          slug: created.partner.slug,
+          loginPrefix: created.partner.loginPrefix,
+          secretPreview: created.partner.secretPreview,
+          status: created.partner.status,
+          defaultCompetitionName: created.partner.defaultCompetitionName,
+          accountsCount: 0,
+          createdAt: created.partner.createdAt,
+          lastUsedAt: created.partner.lastUsedAt,
+        },
+      });
+    } catch (err) {
+      console.error('Admin partner creation persistence error:', err);
+      res.status(503).json({ error: 'Unable to save new partner app to database.' });
+    }
+  });
+
+  app.post('/api/admin/partners/status', requireAdmin, async (req: AuthedRequest, res) => {
+    const body = req.body as { partnerId?: string; status?: 'active' | 'revoked' };
+    if (
+      typeof body?.partnerId !== 'string' ||
+      (body.status !== 'active' && body.status !== 'revoked')
+    ) {
+      res.status(400).json({ error: 'Valid partnerId and status (active | revoked) are required.' });
+      return;
+    }
+    const updated = setPropFirmPartnerStatus(body.partnerId, body.status);
+    if (!updated.ok) {
+      res.status(404).json({ error: updated.error });
+      return;
+    }
+    try {
+      await flushLedgerWrites();
+      res.json({ ok: true, status: updated.partner.status });
+    } catch (err) {
+      console.error('Admin partner status persistence error:', err);
+      res.status(503).json({ error: 'Unable to update partner status in database.' });
+    }
+  });
+
+  app.post('/api/admin/partners/rotate', requireAdmin, async (req: AuthedRequest, res) => {
+    const body = req.body as { partnerId?: string };
+    if (typeof body?.partnerId !== 'string' || !body.partnerId.trim()) {
+      res.status(400).json({ error: 'partnerId is required.' });
+      return;
+    }
+    const rotated = rotatePropFirmPartnerSecret(body.partnerId);
+    if (!rotated.ok) {
+      res.status(404).json({ error: rotated.error });
+      return;
+    }
+    try {
+      await flushLedgerWrites();
+      res.json({
+        ok: true,
+        apiSecret: rotated.apiSecret,
+        secretPreview: rotated.partner.secretPreview,
+        status: rotated.partner.status,
+      });
+    } catch (err) {
+      console.error('Admin partner key rotation persistence error:', err);
+      res.status(503).json({ error: 'Unable to save rotated partner key to database.' });
+    }
+  });
+
+  app.get('/api/admin/mirror/events', requireAdmin, (req: AuthedRequest, res) => {
+    const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
+    const onlyMirrored = req.query.onlyMirrored === 'true' || req.query.onlyMirrored === '1';
+    const partnerId = typeof req.query.partnerId === 'string' ? req.query.partnerId : null;
+    const events = listTradeMirrorEvents(limitRaw, onlyMirrored, partnerId);
+    res.json({
+      events,
+      partners: listPartnerFilterOptions(),
+      telegramConfigured: isTelegramConfigured(),
+      minHoldSeconds: MIN_TRADE_HOLD_SECONDS,
+    });
+  });
+
+  app.post('/api/admin/mirror/test-telegram', requireAdmin, async (_req: AuthedRequest, res) => {
+    if (!isTelegramConfigured()) {
+      res.status(503).json({
+        error: 'Telegram Bot is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_ADMIN_CHAT_ID on the server.',
+      });
+      return;
+    }
+    const result = await sendTelegramRawMessage(
+      `Usy FX Academy — Admin Trade Mirror test alert.\nTelegram notifications are active.\nTime: ${new Date().toISOString()}`,
+    );
+    if (!result.sent) {
+      res.status(502).json({ error: result.error || 'Telegram API rejected the test message.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/competition/leaderboard', requireAuth, async (req, res) => {
+    try {
+      const partnerId = typeof req.query.partnerId === 'string' ? req.query.partnerId : null;
       const quotes = await getLiveMarketQuotes();
       const qMap = Object.fromEntries(
         quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
       );
       evaluateMarketTriggers(qMap);
-      const standings = getServerCompetitionStandings(qMap);
-      res.json({ standings });
+      flushAutoMirrorEvents();
+      const standings = getServerCompetitionStandings(qMap, partnerId);
+      res.json({
+        standings,
+        partners: listPartnerFilterOptions(),
+      });
     } catch (err) {
       console.error('Leaderboard error:', err);
       res.status(500).json({ error: 'Unable to load leaderboard right now.' });

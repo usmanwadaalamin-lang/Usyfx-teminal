@@ -154,7 +154,16 @@ function initFirebaseAdmin(): App | null {
   initAttempted = true;
 
   const appletCfg = readAppletConfig();
-  const envProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  const safeProjectIdPattern = /^[a-z][a-z0-9\-]{4,29}[a-z0-9]$/;
+  const rawEnvProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+  const validEnvProjectId =
+    rawEnvProjectId && safeProjectIdPattern.test(rawEnvProjectId) ? rawEnvProjectId : '';
+  if (rawEnvProjectId && !validEnvProjectId) {
+    console.warn(
+      '[FirebaseAdmin] FIREBASE_PROJECT_ID is not a valid GCP project ID (e.g. gen-lang-client-0388334307); falling back to firebase-applet-config.json. Move any service account JSON strictly to FIREBASE_SERVICE_ACCOUNT.',
+    );
+  }
+  const envProjectId = validEnvProjectId;
   const envClientEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
   const envPrivateKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
   const envServiceAccount = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
@@ -180,7 +189,9 @@ function initFirebaseAdmin(): App | null {
   if (envServiceAccount) {
     try {
       const sa = parseServiceAccountJson(envServiceAccount);
-      cachedProjectId = sa.projectId || envProjectId || appletCfg.projectId || '';
+      const safeSaProjectId =
+        sa.projectId && safeProjectIdPattern.test(sa.projectId) ? sa.projectId : '';
+      cachedProjectId = safeSaProjectId || envProjectId || appletCfg.projectId || '';
       cachedMode = 'service_account_json';
       cachedInitError = null;
       cachedApp = initializeApp({

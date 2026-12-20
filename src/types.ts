@@ -112,12 +112,32 @@ export interface AccountSummary {
   vtuOrders: VtuOrderItem[];
 }
 
+export interface PropFirmPartnerSummary {
+  id: string;
+  name: string;
+  slug: string;
+  loginPrefix: string;
+  secretPreview: string;
+  status: 'active' | 'revoked';
+  defaultCompetitionName: string;
+  accountsCount: number;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+
+export interface PartnerFilterOption {
+  id: string;
+  name: string;
+}
+
 export interface IssuedPropAccountSummary {
   accountId: string;
   loginId: string;
   traderName: string;
   traderEmail: string;
   competitionName: string;
+  partnerId?: string;
+  partnerName?: string;
   accountSize: number;
   phase: ChallengePhase;
   status: 'active' | 'suspended';
@@ -126,6 +146,7 @@ export interface IssuedPropAccountSummary {
   paymentReference: string | null;
   createdAt: string;
   lastLoginAt: string | null;
+  isMirrored?: boolean;
   rules: {
     profitTargetPct: number;
     phase2TargetPct: number;
@@ -135,12 +156,49 @@ export interface IssuedPropAccountSummary {
   };
 }
 
+export type TradeMirrorEventAction =
+  | 'OPEN_MARKET'
+  | 'PENDING_PLACED'
+  | 'PENDING_TRIGGERED'
+  | 'MODIFY_SLTP'
+  | 'CLOSE_MANUAL'
+  | 'CLOSE_AUTO'
+  | 'CANCEL_PENDING'
+  | 'BLOCKED_SHORT_HOLD';
+
+export interface TradeMirrorEventItem {
+  id: string;
+  action: TradeMirrorEventAction;
+  accountId: string;
+  loginId: string;
+  traderName: string;
+  partnerId?: string;
+  partnerName?: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'MARKET' | 'BUY_LIMIT' | 'SELL_LIMIT' | 'BUY_STOP' | 'SELL_STOP';
+  lotSize: number;
+  entryPrice: number;
+  exitPrice: number | null;
+  stopLoss: number | null;
+  takeProfit: number | null;
+  pnlUsd: number | null;
+  durationSec: number | null;
+  closeReason: 'MANUAL' | 'SL' | 'TP' | 'STOP_OUT' | null;
+  isMirrored: boolean;
+  flaggedShortHold: boolean;
+  telegramSent: boolean;
+  createdAt: string;
+}
+
 export interface PropSessionState {
   token: string;
   loginId: string;
   traderName: string;
   accountSize: number;
   competitionName: string;
+  partnerId?: string;
+  partnerName?: string;
 }
 
 export interface CompetitionStanding {
@@ -153,6 +211,8 @@ export interface CompetitionStanding {
   tradingDaysCount?: number;
   challengeAccountSize?: number;
   challengePhase?: ChallengePhase;
+  partnerId?: string;
+  partnerName?: string;
   isVIP: boolean;
 }
 

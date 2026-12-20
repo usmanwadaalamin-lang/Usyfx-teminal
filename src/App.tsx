@@ -48,6 +48,7 @@ import {
   CompetitionStanding,
   CourseItem,
   MarketQuote,
+  PartnerFilterOption,
   PropSessionState,
   SignalItem,
   UserProfileDoc,
@@ -57,10 +58,7 @@ type NavTab = 'watchlist' | 'chart' | 'compete' | 'community' | 'menu';
 
 export default function App() {
   const isOnline = useOnlineStatus();
-  const [lang, setLang] = useState<Lang>(() => {
-    const saved = localStorage.getItem('usyfx_lang');
-    return saved === 'en' ? 'en' : 'ha';
-  });
+  const [lang, setLang] = useState<Lang>('en');
 
   // Default directly to live TradingView-synced Chart & Competition terminal
   const [activeTab, setActiveTab] = useState<NavTab>('chart');
@@ -81,6 +79,8 @@ export default function App() {
   // Server Authoritative Demo & Competition State
   const [account, setAccount] = useState<AccountSummary | null>(null);
   const [standings, setStandings] = useState<CompetitionStanding[]>([]);
+  const [leaderboardPartners, setLeaderboardPartners] = useState<PartnerFilterOption[]>([]);
+  const [leaderboardPartnerId, setLeaderboardPartnerId] = useState<string>('all');
   // Purchased Competition Account session (held strictly in JS memory per security rules)
   const [propSession, setPropSession] = useState<PropSessionState | null>(null);
   const [showPropLoginModal, setShowPropLoginModal] = useState(false);
@@ -121,11 +121,15 @@ export default function App() {
         propSession?.token ||
         (auth.currentUser ? await auth.currentUser.getIdToken() : null);
       if (!token) return;
+      const lbQuery =
+        leaderboardPartnerId && leaderboardPartnerId !== 'all'
+          ? `?partnerId=${encodeURIComponent(leaderboardPartnerId)}`
+          : '';
       const [accRes, lbRes] = await Promise.all([
         fetch('/api/account/summary', {
           headers: { Authorization: `Bearer ${token}` },
         }),
-        fetch('/api/competition/leaderboard', {
+        fetch(`/api/competition/leaderboard${lbQuery}`, {
           headers: { Authorization: `Bearer ${token}` },
         }),
       ]);
@@ -139,8 +143,14 @@ export default function App() {
         setAccount(accData);
       }
       if (lbRes.ok) {
-        const lbData = (await lbRes.json()) as { standings: CompetitionStanding[] };
+        const lbData = (await lbRes.json()) as {
+          standings: CompetitionStanding[];
+          partners?: PartnerFilterOption[];
+        };
         setStandings(lbData.standings || []);
+        if (Array.isArray(lbData.partners)) {
+          setLeaderboardPartners(lbData.partners);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -153,7 +163,13 @@ export default function App() {
       }
       console.error('Failed to load account summary:', err);
     }
-  }, [propSession]);
+  }, [propSession, leaderboardPartnerId]);
+
+  useEffect(() => {
+    if (isTraderSignedIn) {
+      void fetchAccountAndLeaderboard(false);
+    }
+  }, [leaderboardPartnerId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Auth State Subscription & User Profile Initialization
   useEffect(() => {
@@ -203,10 +219,8 @@ export default function App() {
         } else {
           const existing = snap.data() as UserProfileDoc;
           setUserProfile(existing);
-          if (existing.language === 'ha' || existing.language === 'en') {
-            setLang(existing.language);
-            localStorage.setItem('usyfx_lang', existing.language);
-          }
+          setLang('en');
+          localStorage.setItem('usyfx_lang', 'en');
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -455,14 +469,14 @@ export default function App() {
     await signOut(auth);
   };
 
-  const handleChangeLang = async (nextLang: Lang) => {
-    setLang(nextLang);
-    localStorage.setItem('usyfx_lang', nextLang);
+  const handleChangeLang = async (_nextLang: Lang) => {
+    setLang('en');
+    localStorage.setItem('usyfx_lang', 'en');
     if (user) {
       const path = `users/${user.uid}`;
       try {
         await updateDoc(doc(db, 'users', user.uid), {
-          language: nextLang,
+          language: 'en',
           updatedAt: serverTimestamp(),
         });
       } catch (err) {
@@ -553,9 +567,11 @@ export default function App() {
       },
       body: JSON.stringify({ tradeId }),
     });
-    if (res.ok) {
-      await fetchAccountAndLeaderboard();
+    const data = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || 'Unable to close trade.');
     }
+    await fetchAccountAndLeaderboard();
   };
 
   const handleResetDemo = async () => {
@@ -835,6 +851,9 @@ export default function App() {
             lang={lang}
             account={account}
             standings={standings}
+            partners={leaderboardPartners}
+            selectedPartnerId={leaderboardPartnerId}
+            onSelectPartner={setLeaderboardPartnerId}
             isSignedIn={isTraderSignedIn}
             onSignIn={() => setShowPropLoginModal(true)}
             onCloseTrade={handleCloseTrade}

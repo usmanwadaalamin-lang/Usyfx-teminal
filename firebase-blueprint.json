@@ -184,6 +184,12 @@
     },
     "/server_pending_intents/{refHash}": {
       "description": "Server-only (Admin SDK) pending Paystack payment intents; denied to clients by firestore.rules"
+    },
+    "/admin_trade_events/{eventId}": {
+      "description": "Server-only (Admin SDK) live trade mirror event log for admin alerts; denied to clients by firestore.rules"
+    },
+    "/propfirm_partners/{partnerId}": {
+      "description": "Server-only (Admin SDK) partner prop firm apps with SHA-256 hashed API keys, login prefixes, and status; denied to clients by firestore.rules"
     }
   }
 }

@@ -15,7 +15,7 @@ interface Props {
   onDeleteMessage: (messageId: string) => Promise<void>;
 }
 
-const CHANNELS: ChannelKey[] = ['general', 'hausa', 'setups', 'vip'];
+const CHANNELS: ChannelKey[] = ['general', 'setups', 'vip'];
 
 export const CommunityTab: React.FC<Props> = ({
   lang,
@@ -91,9 +91,7 @@ export const CommunityTab: React.FC<Props> = ({
         {!currentUid ? (
           <div className="h-full flex flex-col items-center justify-center text-center space-y-3 p-4">
             <p className="text-sm text-zinc-300">
-              {lang === 'ha'
-                ? 'Shiga da Google don karanta da tattaunawa a dandalin traders.'
-                : 'Sign in with Google to join the live Hausa & English traders community.'}
+              Sign in with Google to join the live traders community.
             </p>
             <button
               type="button"

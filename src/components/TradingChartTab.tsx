@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   CandlestickChart,
@@ -209,6 +209,8 @@ export const TradingChartTab: React.FC<Props> = ({
     setReplayIndex(null);
     setReplayPlaying(false);
     setHoverOhlc(null);
+    setShowBottomBar(false);
+    setIsExpanded(false);
   }, [selectedSymbol]);
 
   useEffect(() => {
@@ -398,6 +400,17 @@ export const TradingChartTab: React.FC<Props> = ({
   const activeQuote = quotes.find((q) => q.symbol === selectedSymbol) || quotes[0];
   const openForPair = (account?.openTrades || []).filter((tr) => tr.symbol === selectedSymbol);
   const pendingForPair = (account?.pendingOrders || []).filter((tr) => tr.symbol === selectedSymbol);
+  const pairPositionsCount = openForPair.length + pendingForPair.length;
+  const prevPositionsCountRef = useRef(pairPositionsCount);
+
+  useEffect(() => {
+    if (prevPositionsCountRef.current > 0 && pairPositionsCount === 0) {
+      setShowBottomBar(false);
+      setIsExpanded(false);
+    }
+    prevPositionsCountRef.current = pairPositionsCount;
+  }, [pairPositionsCount]);
+
   const totalFloating = (account?.openTrades || []).reduce(
     (sum, tr) => sum + (tr.floatingPnlUsd ?? 0),
     0,
@@ -512,11 +525,11 @@ export const TradingChartTab: React.FC<Props> = ({
     side: 'BUY' | 'SELL',
     modeOverride?: 'MARKET' | 'LIMIT' | 'STOP',
   ) => {
-    setShowBottomBar(true);
     if (!isSignedIn) {
       onSignIn();
       return;
     }
+    setShowBottomBar(true);
     const lot = Number(lotSize);
     if (!Number.isFinite(lot) || lot < 0.01 || lot > 5) {
       setFeedback({
@@ -1254,9 +1267,9 @@ export const TradingChartTab: React.FC<Props> = ({
                 setShowBottomBar(false);
                 setIsExpanded(false);
               }}
-              title="Hide Toolbar"
-              aria-label="Hide Toolbar"
-              className="min-h-[30px] min-w-[28px] px-1 rounded-md bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-400 hover:text-white hover:border-zinc-700 transition shrink-0"
+              title="Close Toolbar"
+              aria-label="Close Toolbar"
+              className="min-h-[30px] px-2 rounded-md bg-[#F23645]/15 border border-[#F23645]/40 flex items-center justify-center gap-1 text-[11px] font-semibold text-[#FDA4AF] hover:bg-[#F23645]/25 hover:text-white transition shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>

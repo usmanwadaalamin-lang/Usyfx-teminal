@@ -28,6 +28,150 @@ interface QuoteCache {
 
 let quoteCache: QuoteCache | null = null;
 
+const TF_SEC_MAP: Record<string, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1H': 3600,
+  '4H': 14400,
+  '1D': 86400,
+};
+
+// In-memory live OHLC accumulator fed by every live quote tick (TradingView/Binance)
+const liveCandleBuckets = new Map<string, Map<number, CandlePoint>>();
+
+function recordLiveTickIntoCandles(quotes: MarketQuote[]): void {
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const q of quotes) {
+    if (!Number.isFinite(q.price) || q.price <= 0) continue;
+    for (const [tf, step] of Object.entries(TF_SEC_MAP)) {
+      const bucketTime = nowSec - (nowSec % step);
+      const key = `${q.symbol}:${tf}`;
+      let buckets = liveCandleBuckets.get(key);
+      if (!buckets) {
+        buckets = new Map<number, CandlePoint>();
+        liveCandleBuckets.set(key, buckets);
+      }
+      const existing = buckets.get(bucketTime);
+      if (!existing) {
+        let prevClose = q.price;
+        let maxPrevT = -1;
+        for (const [t, c] of buckets.entries()) {
+          if (t < bucketTime && t > maxPrevT) {
+            maxPrevT = t;
+            prevClose = c.close;
+          }
+        }
+        buckets.set(bucketTime, {
+          time: bucketTime,
+          open: prevClose,
+          high: Number(Math.max(prevClose, q.price).toFixed(q.decimals)),
+          low: Number(Math.min(prevClose, q.price).toFixed(q.decimals)),
+          close: q.price,
+        });
+        if (buckets.size > 160) {
+          const oldest = Math.min(...buckets.keys());
+          buckets.delete(oldest);
+        }
+      } else {
+        existing.high = Number(Math.max(existing.high, q.price).toFixed(q.decimals));
+        existing.low = Number(Math.min(existing.low, q.price).toFixed(q.decimals));
+        existing.close = q.price;
+      }
+    }
+  }
+}
+
+function mergeWithLiveTickCandles(
+  symbol: string,
+  timeframe: string,
+  basePts: CandlePoint[],
+  decimals: number,
+  livePrice: number,
+): CandlePoint[] {
+  const byTime = new Map<number, CandlePoint>();
+  for (const p of basePts) {
+    byTime.set(p.time, { ...p });
+  }
+  const liveMap = liveCandleBuckets.get(`${symbol}:${timeframe}`);
+  if (liveMap && liveMap.size > 0) {
+    const lastHistTime = basePts.length > 0 ? basePts[basePts.length - 1].time : 0;
+    for (const [t, lc] of liveMap.entries()) {
+      if (t >= lastHistTime) {
+        const hist = byTime.get(t);
+        if (hist) {
+          // Preserve real high/low range while applying live TradingView tick precision
+          byTime.set(t, {
+            time: t,
+            open: hist.open,
+            high: Number(Math.max(hist.high, lc.high).toFixed(decimals)),
+            low: Number(Math.min(hist.low, lc.low).toFixed(decimals)),
+            close: lc.close,
+          });
+        } else {
+          byTime.set(t, { ...lc });
+        }
+      }
+    }
+  }
+
+  let pts = Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+  if (pts.length > 120) pts = pts.slice(-120);
+
+  // Ensure smooth open-to-previous-close continuity on non-crypto feeds
+  if (symbol !== 'BTC/USD') {
+    for (let i = 1; i < pts.length; i++) {
+      const openPx = pts[i - 1].close;
+      pts[i].open = openPx;
+      pts[i].high = Number(Math.max(pts[i].high, openPx, pts[i].close).toFixed(decimals));
+      pts[i].low = Number(Math.min(pts[i].low, openPx, pts[i].close).toFixed(decimals));
+    }
+  }
+
+  // Ensure the active live bucket exists so the live candle opens on time
+  const step = TF_SEC_MAP[timeframe] || 300;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentBucket = nowSec - (nowSec % step);
+  if (pts.length > 0) {
+    const last = pts[pts.length - 1];
+    if (currentBucket > last.time && timeframe !== '1D') {
+      pts.push({
+        time: currentBucket,
+        open: last.close,
+        high: Number(Math.max(last.close, livePrice).toFixed(decimals)),
+        low: Number(Math.min(last.close, livePrice).toFixed(decimals)),
+        close: livePrice,
+      });
+      if (pts.length > 120) pts = pts.slice(-120);
+    } else {
+      last.close = livePrice;
+      last.high = Number(Math.max(last.high, last.open, livePrice).toFixed(decimals));
+      last.low = Number(Math.min(last.low, last.open, livePrice).toFixed(decimals));
+    }
+  }
+  return pts;
+}
+
+function alignSeriesToSpot(
+  pts: CandlePoint[],
+  livePrice: number,
+  decimals: number,
+  maxRelOffset = 0.03,
+): CandlePoint[] {
+  if (pts.length === 0 || !Number.isFinite(livePrice) || livePrice <= 0) return pts;
+  const lastClose = pts[pts.length - 1].close;
+  if (!Number.isFinite(lastClose) || lastClose <= 0) return pts;
+  const delta = livePrice - lastClose;
+  if (Math.abs(delta) / livePrice > maxRelOffset) return pts;
+  return pts.map((p) => ({
+    time: p.time,
+    open: Number((p.open + delta).toFixed(decimals)),
+    high: Number((p.high + delta).toFixed(decimals)),
+    low: Number((p.low + delta).toFixed(decimals)),
+    close: Number((p.close + delta).toFixed(decimals)),
+  }));
+}
+
 interface YahooQuoteMeta {
   regularMarketPrice?: number;
   chartPreviousClose?: number;
@@ -294,7 +438,7 @@ function buildTvQuote(
 
 export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
   const now = Date.now();
-  if (quoteCache && now - quoteCache.fetchedAt < 900) {
+  if (quoteCache && now - quoteCache.fetchedAt < 500) {
     return quoteCache.quotes;
   }
 
@@ -511,6 +655,7 @@ export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
   ];
 
   quoteCache = { quotes, fetchedAt: now };
+  recordLiveTickIntoCandles(quotes);
   return quotes;
 }
 
@@ -548,7 +693,8 @@ export async function getSymbolCandles(
   const decimals = quote.decimals;
   const livePrice = quote.price;
 
-  if (symbol === 'BTC/USD') {
+  // Live Binance klines for BTC/USD (BTCUSDT) and XAU/USD (PAXGUSDT spot-gold proxy, basis-aligned to TradingView spot!)
+  if (symbol === 'BTC/USD' || symbol === 'XAU/USD') {
     const binanceMap: Record<string, string> = {
       '1m': '1m',
       '5m': '5m',
@@ -558,9 +704,10 @@ export async function getSymbolCandles(
       '1D': '1d',
     };
     const interval = binanceMap[timeframe] || '5m';
+    const bSym = symbol === 'BTC/USD' ? 'BTCUSDT' : 'PAXGUSDT';
     try {
       const res = await fetch(
-        `https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=${interval}&limit=120`,
+        `https://api.binance.com/api/v3/klines?symbol=${bSym}&interval=${interval}&limit=120`,
         { signal: AbortSignal.timeout(4000) },
       );
       if (res.ok) {
@@ -571,19 +718,18 @@ export async function getSymbolCandles(
             const t = Math.floor(c[0] / 1000);
             map.set(t, {
               time: t,
-              open: Number(parseFloat(c[1]).toFixed(2)),
-              high: Number(parseFloat(c[2]).toFixed(2)),
-              low: Number(parseFloat(c[3]).toFixed(2)),
-              close: Number(parseFloat(c[4]).toFixed(2)),
+              open: Number(parseFloat(c[1]).toFixed(decimals)),
+              high: Number(parseFloat(c[2]).toFixed(decimals)),
+              low: Number(parseFloat(c[3]).toFixed(decimals)),
+              close: Number(parseFloat(c[4]).toFixed(decimals)),
             });
           }
-          const pts = Array.from(map.values()).sort((a, b) => a.time - b.time);
+          let pts = Array.from(map.values()).sort((a, b) => a.time - b.time);
           if (pts.length > 0) {
-            const last = pts[pts.length - 1];
-            last.close = livePrice;
-            last.high = Math.max(last.high, livePrice);
-            last.low = Math.min(last.low, livePrice);
-            return pts;
+            if (symbol === 'XAU/USD') {
+              pts = alignSeriesToSpot(pts, livePrice, decimals, 0.04);
+            }
+            return mergeWithLiveTickCandles(symbol, timeframe, pts, decimals, livePrice);
           }
         }
       }
@@ -679,23 +825,11 @@ export async function getSymbolCandles(
         if (pts.length > 120) {
           pts = pts.slice(-120);
         }
-        // Continuous FX spot OHLC stitching: Yahoo's inverted 4-decimal FX pairs often emit
-        // detached opens (open !== prev.close) or flat T-bars (open === close). Linking each
-        // candle's open to the prior candle's close restores smooth, realistic FX candlesticks.
-        if (symbol !== 'BTC/USD') {
-          for (let i = 1; i < pts.length; i++) {
-            const openPx = pts[i - 1].close;
-            pts[i].open = openPx;
-            pts[i].high = Number(Math.max(pts[i].high, openPx, pts[i].close).toFixed(decimals));
-            pts[i].low = Number(Math.min(pts[i].low, openPx, pts[i].close).toFixed(decimals));
-          }
-        }
+        // Align Yahoo historical FX/Metal candles cleanly onto live TradingView spot basis
+        // so there is never an artificial jump/cliff on the active forming candle.
         if (pts.length > 0) {
-          const last = pts[pts.length - 1];
-          last.close = livePrice;
-          last.high = Number(Math.max(last.high, last.open, livePrice).toFixed(decimals));
-          last.low = Number(Math.min(last.low, last.open, livePrice).toFixed(decimals));
-          return pts;
+          pts = alignSeriesToSpot(pts, livePrice, decimals, symbol === 'XAU/USD' ? 0.04 : 0.02);
+          return mergeWithLiveTickCandles(symbol, timeframe, pts, decimals, livePrice);
         }
       }
     }

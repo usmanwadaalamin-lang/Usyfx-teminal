@@ -321,10 +321,13 @@ export default function App() {
     return unsub;
   }, [fetchAccountAndLeaderboard]);
 
-  // Poll live TradingView-synced market quotes every 2 seconds
+  // Poll live TradingView-synced market quotes every 1 second (non-overlapping)
   useEffect(() => {
     let active = true;
+    let inFlight = false;
     const loadQuotes = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch('/api/market/quotes');
         if (!res.ok) return;
@@ -334,20 +337,26 @@ export default function App() {
         }
       } catch {
         // Keep cached quotes on offline blip
+      } finally {
+        inFlight = false;
       }
     };
     void loadQuotes();
-    const timer = window.setInterval(() => void loadQuotes(), 1500);
+    const timer = window.setInterval(() => void loadQuotes(), 1000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
   }, []);
 
-  // Load Candlestick History for Orders Overlay view
+  // Load Candlestick History cleanly; live candle ticks stream via quotes every 1s
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    setCandles([]);
     const loadCandles = async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
         const res = await fetch(
           `/api/market/candles?symbol=${encodeURIComponent(selectedSymbol)}&timeframe=${encodeURIComponent(
@@ -361,10 +370,12 @@ export default function App() {
         }
       } catch {
         // Ignore offline error
+      } finally {
+        inFlight = false;
       }
     };
     void loadCandles();
-    const timer = window.setInterval(() => void loadCandles(), 15000);
+    const timer = window.setInterval(() => void loadCandles(), 30000);
     return () => {
       active = false;
       window.clearInterval(timer);

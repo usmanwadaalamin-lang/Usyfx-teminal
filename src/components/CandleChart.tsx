@@ -237,6 +237,7 @@ export const CandleChart: React.FC<Props> = ({
     paneH: 0,
   });
   const [renderTick, setRenderTick] = useState(0);
+  const [showJumpLive, setShowJumpLive] = useState(false);
 
   useEffect(() => {
     livePriceRef.current = livePrice;
@@ -426,9 +427,10 @@ export const CandleChart: React.FC<Props> = ({
         borderColor: 'rgba(255, 255, 255, 0.12)',
         timeVisible: true,
         secondsVisible: false,
-        rightOffset: 8,
-        barSpacing: 5,
-        minBarSpacing: 1.5,
+        rightOffset: 6,
+        barSpacing: 7,
+        minBarSpacing: 2,
+        shiftVisibleRangeOnNewBar: true,
         tickMarkFormatter: (ts: Time) => formatWatTime(ts),
       },
       crosshair: {
@@ -444,8 +446,11 @@ export const CandleChart: React.FC<Props> = ({
     };
 
     const mainPriceLineOpts = {
-      priceLineVisible: false,
-      lastValueVisible: false,
+      priceLineVisible: true,
+      priceLineWidth: 1 as const,
+      priceLineStyle: LineStyle.Dotted,
+      priceLineColor: '#00B578',
+      lastValueVisible: true,
       autoscaleInfoProvider: (
         original: () => {
           priceRange: { minValue: number; maxValue: number };
@@ -744,6 +749,12 @@ export const CandleChart: React.FC<Props> = ({
       if (rafId !== null) return;
       rafId = window.requestAnimationFrame(() => {
         rafId = null;
+        try {
+          const sp = chart.timeScale().scrollPosition();
+          setShowJumpLive(typeof sp === 'number' && sp < -4);
+        } catch {
+          // ignore if unmounted
+        }
         updatePaneDimensions();
         bumpOverlay();
       });
@@ -824,12 +835,36 @@ export const CandleChart: React.FC<Props> = ({
   useEffect(() => {
     if (mode !== 'native' || !seriesRef.current || candles.length === 0) return;
 
+    const viewKey = `${symbol}:${timeframe}:${mode}:${decimals}:${chartType}`;
+    const isSameView = fittedViewKeyRef.current === viewKey;
+
     const dedup = new Map<number, CandlePoint>();
     for (const c of candles) {
       if (Number.isFinite(c.time)) {
         dedup.set(c.time, c);
       }
     }
+    // Preserve newer live-ticked candles during periodic 30s background refreshes
+    if (isSameView && sortedCandlesRef.current.length > 0) {
+      for (const liveC of sortedCandlesRef.current) {
+        const existing = dedup.get(liveC.time);
+        if (!existing) {
+          const lastHist = candles[candles.length - 1];
+          if (lastHist && liveC.time > lastHist.time) {
+            dedup.set(liveC.time, liveC);
+          }
+        } else {
+          dedup.set(liveC.time, {
+            time: liveC.time,
+            open: existing.open,
+            high: Math.max(existing.high, liveC.high),
+            low: Math.min(existing.low, liveC.low),
+            close: liveC.close,
+          });
+        }
+      }
+    }
+
     const sorted = Array.from(dedup.values()).sort((a, b) => a.time - b.time);
     if (sorted.length === 0) return;
 
@@ -946,12 +981,12 @@ export const CandleChart: React.FC<Props> = ({
       );
     }
 
-    const viewKey = `${symbol}:${timeframe}:${mode}:${decimals}:${chartType}`;
-    if (fittedViewKeyRef.current !== viewKey) {
+    if (!isSameView) {
       fittedViewKeyRef.current = viewKey;
-      const from = Math.max(0, sorted.length - 100);
-      const to = sorted.length + 10;
+      const from = Math.max(0, sorted.length - 68);
+      const to = sorted.length + 6;
       chartRef.current?.timeScale().setVisibleLogicalRange({ from, to });
+      setShowJumpLive(false);
     }
     updatePaneDimensions();
     bumpOverlay();
@@ -973,7 +1008,7 @@ export const CandleChart: React.FC<Props> = ({
     const currentBucket = nowSec - (nowSec % step);
     const last = lastCandleRef.current;
 
-    const canRoll = currentBucket > last.time && currentBucket - last.time <= step * 2;
+    const canRoll = currentBucket > last.time && timeframe !== '1D';
     const updated: CandlePoint = canRoll
       ? {
           time: currentBucket,
@@ -996,6 +1031,9 @@ export const CandleChart: React.FC<Props> = ({
       if (idx >= 0) sortedCandlesRef.current[idx] = updated;
       else sortedCandlesRef.current.push(updated);
     }
+
+    const bullColor = updated.close >= updated.open ? '#00B578' : '#E8532A';
+    seriesRef.current.applyOptions({ priceLineColor: bullColor });
 
     if (chartType === 'line' || chartType === 'area') {
       seriesRef.current.update({
@@ -2213,6 +2251,22 @@ export const CandleChart: React.FC<Props> = ({
             {previewDrawing && renderDrawingSvg(previewDrawing, true)}
           </g>
         </svg>
+      )}
+
+      {/* Jump to live candle button when scrolled back in history */}
+      {showJumpLive && (
+        <button
+          type="button"
+          onClick={() => {
+            chartRef.current?.timeScale().scrollToRealTime();
+            setShowJumpLive(false);
+          }}
+          title="Jump to live candle"
+          aria-label="Jump to live candle"
+          className="absolute bottom-[68px] right-[64px] z-20 w-7 h-7 rounded-full bg-[#161922]/90 border border-white/20 text-zinc-200 hover:text-white hover:border-[#2962FF] flex items-center justify-center shadow-lg transition active:scale-95 text-xs font-bold"
+        >
+          »
+        </button>
       )}
     </div>
   );

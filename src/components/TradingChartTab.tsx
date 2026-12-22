@@ -206,8 +206,18 @@ export const TradingChartTab: React.FC<Props> = ({
   const [indicators, setIndicators] = useState<IndicatorConfig>(() => {
     try {
       const raw = localStorage.getItem('usyfx_indicators');
+      const migrated = localStorage.getItem('usyfx_kz_default_off_v1');
       if (raw) {
-        return { ...DEFAULT_INDICATORS, ...JSON.parse(raw) };
+        const parsed = { ...DEFAULT_INDICATORS, ...JSON.parse(raw) };
+        if (!migrated) {
+          parsed.killzones = false;
+          parsed.dayBreaks = false;
+          localStorage.setItem('usyfx_kz_default_off_v1', '1');
+        }
+        return parsed;
+      }
+      if (!migrated) {
+        localStorage.setItem('usyfx_kz_default_off_v1', '1');
       }
     } catch {
       // ignore storage errors
@@ -984,9 +994,9 @@ export const TradingChartTab: React.FC<Props> = ({
               {/* Row 3: Killzone Legend + Eye Toggle + Active Indicators */}
               {!legendCollapsed && (
                 <div className="pointer-events-auto flex flex-col gap-0.5 pt-0.5">
-                  <div className="flex items-center gap-1.5 text-[11px] font-mono text-zinc-400">
-                    <span className="truncate max-w-[165px]">
-                      KZ 3 ASIA 00-05 · LON · NY
+                  <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                    <span className={`truncate max-w-[165px] transition ${kzVisible ? 'text-cyan-300/90' : 'text-zinc-500/80'}`}>
+                      {kzVisible ? 'KZ 3 ASIA 00-05 · LON · NY' : 'Sessions (OFF)'}
                     </span>
                     <button
                       type="button"
@@ -999,9 +1009,13 @@ export const TradingChartTab: React.FC<Props> = ({
                       }
                       title={kzVisible ? 'Hide Killzones & Day Separators' : 'Show Killzones & Day Separators'}
                       aria-label={kzVisible ? 'Hide Killzones' : 'Show Killzones'}
-                      className="w-6 h-5 rounded bg-black/50 border border-white/10 flex items-center justify-center text-zinc-300 hover:text-white hover:border-white/25 transition shrink-0"
+                      className={`w-6 h-5 rounded border flex items-center justify-center transition shrink-0 ${
+                        kzVisible
+                          ? 'bg-cyan-500/20 border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/30'
+                          : 'bg-black/50 border-white/10 text-zinc-500 hover:text-white hover:border-white/25'
+                      }`}
                     >
-                      {kzVisible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3 text-zinc-500" />}
+                      {kzVisible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
                     </button>
                   </div>
 

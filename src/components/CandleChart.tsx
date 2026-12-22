@@ -138,8 +138,8 @@ export const DEFAULT_INDICATORS: IndicatorConfig = {
   macd: false,
   volume: false,
   showGrid: true,
-  killzones: true,
-  dayBreaks: true,
+  killzones: false,
+  dayBreaks: false,
 };
 
 function computeEstPnlUsd(

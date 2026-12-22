@@ -144,7 +144,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
     try {
       return (
         localStorage.getItem('usyfx_strategy_notes') ||
-        '// Usy FX Strategy Checklist\n1. Check HTF Trend (EMA 20 vs 50)\n2. Mark Key Support & Resistance\n3. Confirm RSI (avoid >70 buy / <30 sell)\n4. Risk max 1% per trade (Prop Firm safe)'
+        '// Savannah Strategy Checklist\n1. Check HTF Trend (EMA 20 vs 50)\n2. Mark Key Support & Resistance\n3. Confirm RSI (avoid >70 buy / <30 sell)\n4. Risk max 1% per trade (Prop Firm safe)'
       );
     } catch {
       return '';
@@ -500,7 +500,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
               <div className="pt-2 border-t border-white/[0.06] text-center space-y-1.5 pb-1">
                 <div className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-300">
                   <HelpCircle className="w-4 h-4" />
-                  <span>Usy FX Academy Help</span>
+                  <span>Savannah Help</span>
                 </div>
                 <p className="text-[10px] text-zinc-500">{DISCLAIMER_TEXT[lang]}</p>
               </div>
@@ -529,6 +529,8 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                     },
                     { key: 'vwap', label: 'VWAP (Intraday)', val: analysis.vwap, color: 'text-orange-400' },
                     { key: 'volume', label: 'Volume (Tick Activity)', val: 'Histogram overlay', color: 'text-emerald-400' },
+                    { key: 'killzones', label: 'Killzones (ASIA / LON / NY)', val: '00–05 / 07–10 / 12–15 UTC', color: 'text-cyan-300' },
+                    { key: 'dayBreaks', label: 'Day Separators (Dashed)', val: 'Vertical UTC lines', color: 'text-blue-400' },
                   ] as const
                 ).map((item) => {
                   const active = indicators[item.key];
@@ -901,6 +903,8 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                     indicators.volume && 'Volume',
                     indicators.rsi && 'RSI (14)',
                     indicators.macd && 'MACD (12,26,9)',
+                    indicators.killzones && 'Killzones (ASIA/LON/NY)',
+                    indicators.dayBreaks && 'Day Breaks',
                   ]
                     .filter(Boolean)
                     .join(', ') || 'None'}
@@ -920,6 +924,26 @@ export const AnalysisHubSheet: React.FC<Props> = ({
                 <span>Chart Gridlines</span>
                 <span className={indicators.showGrid ? 'text-[#089981] font-bold' : 'text-zinc-500 font-bold'}>
                   {indicators.showGrid ? 'ON' : 'OFF'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSetIndicators({ ...indicators, killzones: !indicators.killzones })}
+                className="w-full rounded-xl bg-[#1E1F23] px-4 py-3 flex items-center justify-between"
+              >
+                <span>Session Killzones (ASIA / LON / NY)</span>
+                <span className={indicators.killzones ? 'text-[#089981] font-bold' : 'text-zinc-500 font-bold'}>
+                  {indicators.killzones ? 'ON' : 'OFF'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSetIndicators({ ...indicators, dayBreaks: !indicators.dayBreaks })}
+                className="w-full rounded-xl bg-[#1E1F23] px-4 py-3 flex items-center justify-between"
+              >
+                <span>Dashed Day Separators</span>
+                <span className={indicators.dayBreaks ? 'text-[#089981] font-bold' : 'text-zinc-500 font-bold'}>
+                  {indicators.dayBreaks ? 'ON' : 'OFF'}
                 </span>
               </button>
               <button

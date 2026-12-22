@@ -5,12 +5,24 @@ import { PropSessionState } from '../types';
 
 interface Props {
   lang: Lang;
+  initialLoginId?: string;
+  standalone?: boolean;
+  onAdminSignIn?: () => void;
   onSuccess: (session: PropSessionState) => void;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
-export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }) => {
-  const [loginId, setLoginId] = useState('');
+export const PropFirmLoginModal: React.FC<Props> = ({
+  lang,
+  initialLoginId = '',
+  standalone = false,
+  onAdminSignIn,
+  onSuccess,
+  onClose,
+}) => {
+  const [loginId, setLoginId] = useState(() =>
+    initialLoginId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24),
+  );
   const [password, setPassword] = useState('');
   const [showPass, setShowPass] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -32,7 +44,11 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
     try {
       const res = await fetch('/api/propfirm/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'fetch',
+        },
         body: JSON.stringify({ loginId: cleanId, password }),
       });
       const data = (await res.json()) as {
@@ -78,11 +94,19 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm"
-      onClick={onClose}
+      className={
+        standalone
+          ? 'min-h-[100dvh] w-full bg-[#090C11] flex flex-col items-center justify-center p-4 overflow-x-hidden'
+          : 'fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm'
+      }
+      onClick={standalone ? undefined : onClose}
     >
       <div
-        className="w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-zinc-800 bg-[#0D1117] p-5 space-y-4 shadow-2xl"
+        className={
+          standalone
+            ? 'w-full max-w-md rounded-2xl border border-zinc-800 bg-[#0D1117] p-6 space-y-5 shadow-2xl'
+            : 'w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-zinc-800 bg-[#0D1117] p-5 space-y-4 shadow-2xl'
+        }
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
@@ -92,29 +116,39 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
             </div>
             <div>
               <h3 className="text-base font-bold text-white">
-                {lang === 'ha' ? 'Shiga Asusun Gasa (Login)' : 'Competition Account Login'}
+                {standalone
+                  ? lang === 'ha'
+                    ? 'Savannah Trader Login'
+                    : 'Savannah Trader Login'
+                  : lang === 'ha'
+                    ? 'Shiga Asusun Gasa (Login)'
+                    : 'Competition Account Login'}
               </h3>
               <p className="text-[11px] text-zinc-400">
                 {lang === 'ha'
                   ? 'Shigar da Login ID da Password da aka ba ka bayan biya'
-                  : 'Enter the Login ID & Password issued after registration'}
+                  : 'Enter your Login ID & Password to access your live account'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="w-9 h-9 rounded-full bg-zinc-900 flex items-center justify-center text-zinc-400 hover:text-white shrink-0"
-            aria-label="Close"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          {!standalone && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-9 h-9 rounded-full bg-zinc-900 flex items-center justify-center text-zinc-400 hover:text-white shrink-0"
+              aria-label="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <label className="block space-y-1">
             <span className="text-xs font-semibold text-zinc-300">
-              {lang === 'ha' ? 'Login ID (misali UFX-482910 ko APX-482910)' : 'Login ID (e.g. UFX-482910 or APX-482910)'}
+              {lang === 'ha'
+                ? 'Login ID (misali SF5-9124178 ko UFX-482910)'
+                : 'Login ID (e.g. SF5-9124178 or UFX-482910)'}
             </span>
             <input
               type="text"
@@ -122,10 +156,15 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
               autoComplete="username"
               value={loginId}
               onChange={(e) => setLoginId(e.target.value)}
-              placeholder="UFX-123456 / APX-123456"
+              placeholder="SF5-9124178 / UFX-123456"
               className="w-full min-h-[46px] rounded-xl border border-zinc-700 bg-black px-3.5 text-sm font-mono uppercase tracking-wide text-white placeholder:text-zinc-600 focus:border-[#089981] focus:outline-none"
             />
           </label>
+          <p className="text-[10px] leading-relaxed text-zinc-500">
+            {lang === 'ha'
+              ? 'Asusun Prop Firm na waje (kamar Savannah Funded) suna haɗuwa ta partner API (/api/propfirm/provision) sannan ka shiga da Login ID dinka anan.'
+              : 'Partner prop firm accounts (e.g. SF5-*) connect through our partner bridge (/api/propfirm/provision); log in here using your issued Login ID and password.'}
+          </p>
 
           <label className="block space-y-1">
             <span className="text-xs font-semibold text-zinc-300">
@@ -174,6 +213,18 @@ export const PropFirmLoginModal: React.FC<Props> = ({ lang, onSuccess, onClose }
             </span>
           </button>
         </form>
+
+        {standalone && onAdminSignIn && (
+          <div className="pt-2 border-t border-zinc-800/80 text-center">
+            <button
+              type="button"
+              onClick={onAdminSignIn}
+              className="text-[11px] text-zinc-500 hover:text-zinc-300 transition"
+            >
+              {lang === 'ha' ? 'Shigar Admin (Google)' : 'Admin sign in (Google)'}
+            </button>
+          </div>
+        )}
 
         <p className="text-[10px] text-zinc-500 text-center">{DISCLAIMER_TEXT[lang]}</p>
       </div>

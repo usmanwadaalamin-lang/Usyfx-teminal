@@ -105,7 +105,7 @@ export const STARTER_SIGNALS: SignalItem[] = [
 export const STARTER_SPOTS: AcademySpotItem[] = [
   {
     id: 'hub-kano',
-    name: 'Usy FX Academy — Kano Flagship Hub',
+    name: 'Savannah — Kano Flagship Hub',
     city: 'Kano',
     address: 'Zoo Road, Tarauni District, Kano',
     lat: 11.9764,
@@ -115,7 +115,7 @@ export const STARTER_SPOTS: AcademySpotItem[] = [
   },
   {
     id: 'hub-abuja',
-    name: 'Usy FX Academy — Abuja Study Desk',
+    name: 'Savannah — Abuja Study Desk',
     city: 'Abuja',
     address: 'Aminu Kano Crescent, Wuse II, Abuja',
     lat: 9.0765,
@@ -125,7 +125,7 @@ export const STARTER_SPOTS: AcademySpotItem[] = [
   },
   {
     id: 'hub-lagos',
-    name: 'Usy FX Academy — Lagos Meetup Lounge',
+    name: 'Savannah — Lagos Meetup Lounge',
     city: 'Lagos',
     address: 'Allen Avenue, Ikeja, Lagos',
     lat: 6.6018,

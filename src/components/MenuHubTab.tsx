@@ -100,7 +100,7 @@ export const MenuHubTab: React.FC<Props> = ({
   const [issuedList, setIssuedList] = useState<IssuedPropAccountSummary[]>([]);
   const [issueName, setIssueName] = useState('');
   const [issueEmail, setIssueEmail] = useState('');
-  const [issueComp, setIssueComp] = useState('Usy FX Monthly Cup');
+  const [issueComp, setIssueComp] = useState('Savannah Challenge');
   const [issueSize, setIssueSize] = useState('10000');
   const [issuePass, setIssuePass] = useState('');
   const [issueTarget, setIssueTarget] = useState('8');
@@ -480,7 +480,7 @@ export const MenuHubTab: React.FC<Props> = ({
                   onChange={(e) => setIssuePartnerId(e.target.value)}
                   className="min-h-[40px] rounded-lg border border-zinc-700 bg-black px-2.5 text-xs text-white"
                 >
-                  <option value="default">Usy FX Academy (UFX-)</option>
+                  <option value="default">Savannah (UFX-)</option>
                   {partnerList
                     .filter((p) => p.status === 'active')
                     .map((p) => (
@@ -615,7 +615,7 @@ export const MenuHubTab: React.FC<Props> = ({
                   <button
                     type="button"
                     onClick={async () => {
-                      const text = `Usy FX Academy Competition Login\nCompetition: ${lastIssued.competitionName}\nAccount Size: $${lastIssued.accountSize.toLocaleString('en-US')}\nLogin ID: ${lastIssued.loginId}\nPassword: ${lastIssued.password}`;
+                      const text = `Savannah Competition Login\nCompetition: ${lastIssued.competitionName}\nAccount Size: $${lastIssued.accountSize.toLocaleString('en-US')}\nLogin ID: ${lastIssued.loginId}\nPassword: ${lastIssued.password}`;
                       try {
                         await navigator.clipboard.writeText(text);
                         setAdminMsg('Credentials copied to clipboard.');
@@ -1369,7 +1369,7 @@ export const MenuHubTab: React.FC<Props> = ({
       <div className="rounded-2xl border border-zinc-800 bg-[#0A0D12] p-4 flex items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm font-bold text-white truncate">
-            {userEmail || (lang === 'ha' ? 'Bako a Usy FX Academy' : 'Guest Trader')}
+            {userEmail || (lang === 'ha' ? 'Bako a Savannah' : 'Guest Trader')}
           </p>
           <p className="text-xs font-mono text-zinc-400">
             {lang === 'ha' ? 'Asusun Kasuwa' : 'Live Equity'}: $
@@ -1475,7 +1475,7 @@ export const MenuHubTab: React.FC<Props> = ({
 
       {/* PWA Install */}
       <div className="rounded-2xl border border-zinc-800 bg-[#0A0D12] p-4 flex flex-wrap items-center justify-between gap-3">
-        <span className="text-xs text-zinc-400">Install Usy FX Academy on your device</span>
+        <span className="text-xs text-zinc-400">Install Savannah on your device</span>
         <PWAInstallButton lang="en" compact />
       </div>
 

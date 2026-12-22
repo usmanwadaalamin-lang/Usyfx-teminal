@@ -77,6 +77,10 @@ export interface PropFirmStatus {
   breachReason: 'MAX_DAILY_LOSS' | 'MAX_DRAWDOWN' | null;
   profitTargetPct: number;
   profitTargetUsd: number;
+  phase1TargetPct?: number;
+  phase2TargetPct?: number;
+  maxDailyLossPct?: number;
+  maxDrawdownPct?: number;
   dailyStartEquityUsd: number;
   dailyLossLimitUsd: number;
   dailyLossUsedUsd: number;
@@ -85,8 +89,10 @@ export interface PropFirmStatus {
   tradingDaysCount: number;
   minTradingDays: number;
   fundedAt: string | null;
+  startedAt?: string | null;
   equityCurve: EquityPoint[];
   competitionName?: string;
+  partnerName?: string;
 }
 
 export interface AccountSummary {
@@ -94,6 +100,7 @@ export interface AccountSummary {
   displayName?: string;
   loginId?: string | null;
   competitionName?: string | null;
+  partnerName?: string | null;
   isPropAccount?: boolean;
   walletBalanceNgn: number;
   isVIP: boolean;

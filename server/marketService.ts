@@ -117,26 +117,227 @@ function buildYahooQuote(
   };
 }
 
+interface TvScanResponse {
+  data?: Array<{
+    s: string;
+    d: Array<number | null>;
+  }>;
+}
+
+interface TvScanQuote {
+  close: number;
+  bid: number | null;
+  ask: number | null;
+  changePct: number | null;
+  changeAbs: number | null;
+  updateTime: number | null;
+}
+
+async function fetchTradingViewQuotes(
+  market: 'forex' | 'cfd',
+  tickers: string[],
+): Promise<Record<string, TvScanQuote>> {
+  try {
+    const res = await fetch(`https://scanner.tradingview.com/${market}/scan`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0',
+      },
+      body: JSON.stringify({
+        symbols: { tickers },
+        columns: ['close', 'bid', 'ask', 'change', 'change_abs', 'update_time'],
+      }),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return {};
+    const json = (await res.json()) as TvScanResponse;
+    const out: Record<string, TvScanQuote> = {};
+    for (const row of json.data || []) {
+      const [close, bid, ask, changePct, changeAbs, updateTime] = row.d || [];
+      if (typeof close !== 'number' || !Number.isFinite(close) || close <= 0) continue;
+      out[row.s] = {
+        close,
+        bid: typeof bid === 'number' && Number.isFinite(bid) && bid > 0 ? bid : null,
+        ask: typeof ask === 'number' && Number.isFinite(ask) && ask > 0 ? ask : null,
+        changePct: typeof changePct === 'number' && Number.isFinite(changePct) ? changePct : null,
+        changeAbs: typeof changeAbs === 'number' && Number.isFinite(changeAbs) ? changeAbs : null,
+        updateTime: typeof updateTime === 'number' && Number.isFinite(updateTime) ? updateTime : null,
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function fetchSpotGoldApi(): Promise<number | null> {
+  try {
+    const res = await fetch('https://api.gold-api.com/price/XAU', {
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { price?: number };
+    return typeof json.price === 'number' && Number.isFinite(json.price) && json.price > 0
+      ? json.price
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBinanceBookTicker(symbol: string): Promise<{ bid: number; ask: number } | null> {
+  try {
+    const res = await fetch(`https://api.binance.com/api/v3/ticker/bookTicker?symbol=${symbol}`, {
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { bidPrice?: string; askPrice?: string };
+    const bid = parseFloat(json.bidPrice || '');
+    const ask = parseFloat(json.askPrice || '');
+    if (Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > 0) {
+      return { bid, ask };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function buildTvQuote(
+  symbol: string,
+  name: string,
+  nameHa: string,
+  category: 'forex' | 'metals' | 'crypto',
+  decimals: number,
+  pipUnit: number,
+  defaultSpreadPips: number,
+  tv: TvScanQuote | undefined,
+  spotOverride: number | null,
+  yahooMeta: YahooQuoteMeta | null,
+  fallback: MarketQuote,
+): MarketQuote {
+  // Priority 1: Live TradingView Scanner bid/ask (real-time FXCM/FOREXCOM/FX_IDC ticks)
+  if (tv && Number.isFinite(tv.close) && tv.close > 0) {
+    const price = Number(tv.close.toFixed(decimals));
+    const halfSpread = (defaultSpreadPips * pipUnit) / 2;
+    let bid = tv.bid !== null ? Number(tv.bid.toFixed(decimals)) : Number((price - halfSpread).toFixed(decimals));
+    let ask = tv.ask !== null ? Number(tv.ask.toFixed(decimals)) : Number((price + halfSpread).toFixed(decimals));
+
+    // Guard against inverted or stale delayed bid/ask (e.g. >1% away from close)
+    const maxDrift = price * 0.01;
+    if (
+      ask < bid ||
+      Math.abs(bid - price) > maxDrift ||
+      Math.abs(ask - price) > maxDrift
+    ) {
+      bid = Number((price - halfSpread).toFixed(decimals));
+      ask = Number((price + halfSpread).toFixed(decimals));
+    }
+
+    const mid = Number(((bid + ask) / 2).toFixed(decimals));
+    const spreadPips = Number(Math.max(0.1, (ask - bid) / pipUnit).toFixed(1));
+    const changeAbs =
+      tv.changeAbs !== null ? Number(tv.changeAbs.toFixed(decimals)) : fallback.changeAbs;
+    const changePct =
+      tv.changePct !== null ? Number(tv.changePct.toFixed(2)) : fallback.changePct;
+
+    return {
+      symbol,
+      name,
+      nameHa,
+      category,
+      price: mid,
+      changeAbs,
+      changePct,
+      bid,
+      ask,
+      spreadPips,
+      decimals,
+      source: 'tradingview-live',
+    };
+  }
+
+  // Priority 2: Spot Gold API override (for XAU/USD instead of futures GC=F)
+  if (spotOverride !== null && spotOverride > 0) {
+    const price = Number(spotOverride.toFixed(decimals));
+    const halfSpread = (defaultSpreadPips * pipUnit) / 2;
+    return {
+      symbol,
+      name,
+      nameHa,
+      category,
+      price,
+      changeAbs: fallback.changeAbs,
+      changePct: fallback.changePct,
+      bid: Number((price - halfSpread).toFixed(decimals)),
+      ask: Number((price + halfSpread).toFixed(decimals)),
+      spreadPips: defaultSpreadPips,
+      decimals,
+      source: 'gold-api-live',
+    };
+  }
+
+  // Priority 3: Yahoo Finance live fallback
+  return buildYahooQuote(
+    symbol,
+    name,
+    nameHa,
+    category,
+    decimals,
+    pipUnit,
+    defaultSpreadPips,
+    yahooMeta,
+    fallback,
+  );
+}
+
 export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
   const now = Date.now();
-  if (quoteCache && now - quoteCache.fetchedAt < 1200) {
+  if (quoteCache && now - quoteCache.fetchedAt < 900) {
     return quoteCache.quotes;
   }
 
   const prevBySymbol = Object.fromEntries((quoteCache?.quotes || []).map((q) => [q.symbol, q]));
 
-  const [eurMeta, gbpMeta, jpyMeta, xauMeta, ngnMeta, btcTicker] = await Promise.all([
-    fetchYahooLiveMeta('EURUSD=X'),
-    fetchYahooLiveMeta('GBPUSD=X'),
-    fetchYahooLiveMeta('USDJPY=X'),
-    fetchYahooLiveMeta('GC=F'),
-    fetchYahooLiveMeta('NGN=X'),
+  const [tvForex, tvCfd, btcTicker, btcBook] = await Promise.all([
+    fetchTradingViewQuotes('forex', ['FX:EURUSD', 'FX:GBPUSD', 'FX:USDJPY', 'FX_IDC:USDNGN']),
+    fetchTradingViewQuotes('cfd', ['FOREXCOM:XAUUSD', 'TVC:GOLD']),
     fetchBinanceBtcLive(),
+    fetchBinanceBookTicker('BTCUSDT'),
   ]);
 
-  const btcPrice = btcTicker ? Number(parseFloat(btcTicker.lastPrice).toFixed(2)) : null;
-  const btcBid = btcTicker ? Number(parseFloat(btcTicker.bidPrice).toFixed(2)) : null;
-  const btcAsk = btcTicker ? Number(parseFloat(btcTicker.askPrice).toFixed(2)) : null;
+  // Only hit slower Yahoo/gold-api fallbacks if TradingView missed a symbol
+  const missingEur = !tvForex['FX:EURUSD'];
+  const missingGbp = !tvForex['FX:GBPUSD'];
+  const missingJpy = !tvForex['FX:USDJPY'];
+  const missingNgn = !tvForex['FX_IDC:USDNGN'];
+  const tvGold = tvCfd['FOREXCOM:XAUUSD'] || tvCfd['TVC:GOLD'];
+  const missingGold = !tvGold;
+
+  const [eurMeta, gbpMeta, jpyMeta, ngnMeta, spotGoldPx] = await Promise.all([
+    missingEur ? fetchYahooLiveMeta('EURUSD=X') : Promise.resolve(null),
+    missingGbp ? fetchYahooLiveMeta('GBPUSD=X') : Promise.resolve(null),
+    missingJpy ? fetchYahooLiveMeta('USDJPY=X') : Promise.resolve(null),
+    missingNgn ? fetchYahooLiveMeta('NGN=X') : Promise.resolve(null),
+    missingGold ? fetchSpotGoldApi() : Promise.resolve(null),
+  ]);
+
+  const btcPrice = btcBook
+    ? Number((((btcBook.bid + btcBook.ask) / 2)).toFixed(2))
+    : btcTicker
+      ? Number(parseFloat(btcTicker.lastPrice).toFixed(2))
+      : null;
+  const btcBid = btcBook
+    ? Number(btcBook.bid.toFixed(2))
+    : btcTicker
+      ? Number(parseFloat(btcTicker.bidPrice).toFixed(2))
+      : null;
+  const btcAsk = btcBook
+    ? Number(btcBook.ask.toFixed(2))
+    : btcTicker
+      ? Number(parseFloat(btcTicker.askPrice).toFixed(2))
+      : null;
   const btcChgAbs = btcTicker ? Number(parseFloat(btcTicker.priceChange).toFixed(2)) : null;
   const btcChgPct = btcTicker ? Number(parseFloat(btcTicker.priceChangePercent).toFixed(2)) : null;
 
@@ -145,11 +346,11 @@ export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
     name: 'Bitcoin / U.S. Dollar',
     nameHa: 'Bitcoin / Dalar Amurka',
     category: 'crypto',
-    price: 44956.04,
-    changeAbs: 890.0,
-    changePct: 2.02,
-    bid: 44955.5,
-    ask: 44956.5,
+    price: 45400.0,
+    changeAbs: 0,
+    changePct: 0,
+    bid: 45399.5,
+    ask: 45400.5,
     spreadPips: 1.0,
     decimals: 2,
     source: 'cached-feed',
@@ -163,8 +364,8 @@ export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
           nameHa: 'Bitcoin / Dalar Amurka',
           category: 'crypto',
           price: btcPrice,
-          changeAbs: btcChgAbs ?? 0,
-          changePct: btcChgPct ?? 0,
+          changeAbs: btcChgAbs ?? btcFallback.changeAbs,
+          changePct: btcChgPct ?? btcFallback.changePct,
           bid: btcBid && btcBid > 0 ? btcBid : btcPrice,
           ask: btcAsk && btcAsk > 0 ? btcAsk : btcPrice,
           spreadPips: Number(
@@ -176,31 +377,33 @@ export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
       : btcFallback;
 
   const quotes: MarketQuote[] = [
-    buildYahooQuote(
+    buildTvQuote(
       'EUR/USD',
       'Euro / U.S. Dollar',
       'Yuro / Dalar Amurka',
       'forex',
       5,
       0.0001,
-      0.2,
+      0.3,
+      tvForex['FX:EURUSD'],
+      null,
       eurMeta,
       prevBySymbol['EUR/USD'] || {
         symbol: 'EUR/USD',
         name: 'Euro / U.S. Dollar',
         nameHa: 'Yuro / Dalar Amurka',
         category: 'forex',
-        price: 1.07,
-        changeAbs: 0.0025,
-        changePct: 0.23,
-        bid: 1.06999,
-        ask: 1.07001,
-        spreadPips: 0.2,
+        price: 1.06895,
+        changeAbs: 0,
+        changePct: 0,
+        bid: 1.06893,
+        ask: 1.06896,
+        spreadPips: 0.3,
         decimals: 5,
         source: 'cached-feed',
       },
     ),
-    buildYahooQuote(
+    buildTvQuote(
       'GBP/USD',
       'British Pound / U.S. Dollar',
       'Fam / Dalar Amurka',
@@ -208,23 +411,25 @@ export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
       5,
       0.0001,
       0.3,
+      tvForex['FX:GBPUSD'],
+      null,
       gbpMeta,
       prevBySymbol['GBP/USD'] || {
         symbol: 'GBP/USD',
         name: 'British Pound / U.S. Dollar',
         nameHa: 'Fam / Dalar Amurka',
         category: 'forex',
-        price: 1.278,
-        changeAbs: 0.0022,
-        changePct: 0.17,
-        bid: 1.27798,
-        ask: 1.27801,
+        price: 1.27717,
+        changeAbs: 0,
+        changePct: 0,
+        bid: 1.27715,
+        ask: 1.27718,
         spreadPips: 0.3,
         decimals: 5,
         source: 'cached-feed',
       },
     ),
-    buildYahooQuote(
+    buildTvQuote(
       'USD/JPY',
       'U.S. Dollar / Japanese Yen',
       'Dala / Yen na Japan',
@@ -232,67 +437,73 @@ export async function getLiveMarketQuotes(): Promise<MarketQuote[]> {
       3,
       0.01,
       0.2,
+      tvForex['FX:USDJPY'],
+      null,
       jpyMeta,
       prevBySymbol['USD/JPY'] || {
         symbol: 'USD/JPY',
         name: 'U.S. Dollar / Japanese Yen',
         nameHa: 'Dala / Yen na Japan',
         category: 'forex',
-        price: 162.087,
-        changeAbs: -0.061,
-        changePct: -0.04,
-        bid: 162.086,
-        ask: 162.088,
+        price: 161.617,
+        changeAbs: 0,
+        changePct: 0,
+        bid: 161.616,
+        ask: 161.618,
         spreadPips: 0.2,
         decimals: 3,
         source: 'cached-feed',
       },
     ),
-    buildYahooQuote(
+    buildTvQuote(
       'XAU/USD',
       'Gold / U.S. Dollar',
       'Zinari (Gold) / Dala',
       'metals',
       2,
       0.1,
-      3.0,
-      xauMeta,
+      3.5,
+      tvGold,
+      spotGoldPx,
+      null,
       prevBySymbol['XAU/USD'] || {
         symbol: 'XAU/USD',
         name: 'Gold / U.S. Dollar',
         nameHa: 'Zinari (Gold) / Dala',
         category: 'metals',
-        price: 3699.3,
-        changeAbs: 60.5,
-        changePct: 1.66,
-        bid: 3699.15,
-        ask: 3699.45,
-        spreadPips: 3.0,
+        price: 3647.5,
+        changeAbs: 0,
+        changePct: 0,
+        bid: 3647.33,
+        ask: 3647.73,
+        spreadPips: 4.0,
         decimals: 2,
         source: 'cached-feed',
       },
     ),
     btcQuote,
-    buildYahooQuote(
+    buildTvQuote(
       'USD/NGN',
       'U.S. Dollar / Nigerian Naira',
       'Dala / Nairar Najeriya',
       'forex',
       2,
       0.1,
-      45.0,
+      20.0,
+      tvForex['FX_IDC:USDNGN'],
+      null,
       ngnMeta,
       prevBySymbol['USD/NGN'] || {
         symbol: 'USD/NGN',
         name: 'U.S. Dollar / Nigerian Naira',
         nameHa: 'Dala / Nairar Najeriya',
         category: 'forex',
-        price: 1375.75,
-        changeAbs: -1.38,
-        changePct: -0.1,
-        bid: 1373.5,
-        ask: 1378.0,
-        spreadPips: 45.0,
+        price: 1378.13,
+        changeAbs: 0,
+        changePct: 0,
+        bid: 1377.13,
+        ask: 1379.13,
+        spreadPips: 20.0,
         decimals: 2,
         source: 'cached-feed',
       },
@@ -339,6 +550,7 @@ export async function getSymbolCandles(
 
   if (symbol === 'BTC/USD') {
     const binanceMap: Record<string, string> = {
+      '1m': '1m',
       '5m': '5m',
       '15m': '15m',
       '1H': '1h',
@@ -382,6 +594,7 @@ export async function getSymbolCandles(
 
   const yahooSym = YAHOO_SYMBOL_MAP[symbol] || 'EURUSD=X';
   const yahooCfg: Record<string, { interval: string; range: string }> = {
+    '1m': { interval: '1m', range: '1d' },
     '5m': { interval: '1m', range: '2d' },
     '15m': { interval: '1m', range: '2d' },
     '1H': { interval: '1h', range: '1mo' },
@@ -419,6 +632,7 @@ export async function getSymbolCandles(
       const q = result?.indicators?.quote?.[0];
       if (ts.length > 0 && q) {
         const tfBucketSec: Record<string, number> = {
+          '1m': 60,
           '5m': 300,
           '15m': 900,
           '1H': 3600,
@@ -490,6 +704,7 @@ export async function getSymbolCandles(
   }
 
   const tfSecMap: Record<string, number> = {
+    '1m': 60,
     '5m': 300,
     '15m': 900,
     '1H': 3600,

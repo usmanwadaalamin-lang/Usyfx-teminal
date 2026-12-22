@@ -32,7 +32,7 @@ export const AcademyTab: React.FC<Props> = ({
       <section className="relative rounded-2xl overflow-hidden border border-zinc-800 bg-zinc-900">
         <img
           src="/src/assets/images/usy_fx_academy_hero_1797495998746.jpg"
-          alt="Usy FX Academy Trading Studio"
+          alt="Savannah Trading Studio"
           referrerPolicy="no-referrer"
           className="w-full h-44 sm:h-52 object-cover"
         />
@@ -224,7 +224,7 @@ export const AcademyTab: React.FC<Props> = ({
             <div className="md:col-span-5">
               <img
                 src="/src/assets/images/academy_hub_kano_1797495997543.jpg"
-                alt="Usy FX Academy Kano Hub"
+                alt="Savannah Kano Hub"
                 referrerPolicy="no-referrer"
                 className="w-full h-40 md:h-full object-cover"
               />

@@ -48,6 +48,8 @@ export interface IndicatorConfig {
   macd: boolean;
   volume: boolean;
   showGrid: boolean;
+  killzones: boolean;
+  dayBreaks: boolean;
 }
 
 export interface PriceAlertItem {
@@ -77,6 +79,7 @@ interface Props {
   indicators?: IndicatorConfig;
   symbol: string;
   timeframe: string;
+  priceBasis?: 'bid' | 'ask';
   openTrades?: DemoTradeItem[];
   pendingOrders?: DemoTradeItem[];
   drawnLevels?: number[];
@@ -106,6 +109,7 @@ const TV_SYMBOL_MAP: Record<string, string> = {
 };
 
 const TV_INTERVAL_MAP: Record<string, string> = {
+  '1m': '1',
   '5m': '5',
   '15m': '15',
   '1H': '60',
@@ -114,6 +118,7 @@ const TV_INTERVAL_MAP: Record<string, string> = {
 };
 
 const TF_STEP_MAP: Record<string, number> = {
+  '1m': 60,
   '5m': 300,
   '15m': 900,
   '1H': 3600,
@@ -133,6 +138,8 @@ export const DEFAULT_INDICATORS: IndicatorConfig = {
   macd: false,
   volume: false,
   showGrid: true,
+  killzones: true,
+  dayBreaks: true,
 };
 
 function computeEstPnlUsd(
@@ -166,6 +173,7 @@ export const CandleChart: React.FC<Props> = ({
   indicators = DEFAULT_INDICATORS,
   symbol,
   timeframe,
+  priceBasis = 'ask',
   openTrades = [],
   pendingOrders = [],
   drawnLevels = [],
@@ -221,7 +229,7 @@ export const CandleChart: React.FC<Props> = ({
   const [draggingId, setDraggingId] = useState<string | null>(null);
 
   // Interactive drawing draft state
-  const [draftStart, setDraftStart] = useState<DrawingPoint | null>(null);
+  const [draftPoints, setDraftPoints] = useState<DrawingPoint[]>([]);
   const [draftCursor, setDraftCursor] = useState<DrawingPoint | null>(null);
   const [overlaySize, setOverlaySize] = useState<{ w: number; h: number; paneH: number }>({
     w: 0,
@@ -261,9 +269,9 @@ export const CandleChart: React.FC<Props> = ({
     };
   }, []);
 
-  // Reset pending 2-point draft when switching tool or symbol
+  // Reset pending multi-point draft when switching tool or symbol
   useEffect(() => {
-    setDraftStart(null);
+    setDraftPoints([]);
     setDraftCursor(null);
   }, [activeTool, symbol, timeframe]);
 
@@ -488,8 +496,8 @@ export const CandleChart: React.FC<Props> = ({
       });
     } else if (chartType === 'bars') {
       mainSeries = chart.addSeries(BarSeries, {
-        upColor: '#089981',
-        downColor: '#F23645',
+        upColor: '#00B578',
+        downColor: '#E8532A',
         thinBars: false,
         priceFormat,
         ...mainPriceLineOpts,
@@ -497,22 +505,22 @@ export const CandleChart: React.FC<Props> = ({
     } else if (chartType === 'hollow') {
       mainSeries = chart.addSeries(CandlestickSeries, {
         upColor: 'rgba(0,0,0,0)',
-        downColor: '#F23645',
+        downColor: '#E8532A',
         borderVisible: true,
-        borderUpColor: '#089981',
-        borderDownColor: '#F23645',
-        wickUpColor: '#089981',
-        wickDownColor: '#F23645',
+        borderUpColor: '#00B578',
+        borderDownColor: '#E8532A',
+        wickUpColor: '#00B578',
+        wickDownColor: '#E8532A',
         priceFormat,
         ...mainPriceLineOpts,
       });
     } else {
       mainSeries = chart.addSeries(CandlestickSeries, {
-        upColor: '#089981',
-        downColor: '#F23645',
+        upColor: '#00B578',
+        downColor: '#E8532A',
         borderVisible: false,
-        wickUpColor: '#089981',
-        wickDownColor: '#F23645',
+        wickUpColor: '#00B578',
+        wickDownColor: '#E8532A',
         priceFormat,
         ...mainPriceLineOpts,
       });
@@ -1022,12 +1030,13 @@ export const CandleChart: React.FC<Props> = ({
       if (Number.isFinite(tr.entryPrice) && tr.entryPrice > 0) bounds.push(tr.entryPrice);
       if (tr.stopLoss && Number.isFinite(tr.stopLoss) && tr.stopLoss > 0) bounds.push(tr.stopLoss);
       if (tr.takeProfit && Number.isFinite(tr.takeProfit) && tr.takeProfit > 0) bounds.push(tr.takeProfit);
-      const lineColor = tr.side === 'BUY' ? '#089981' : '#F23645';
+      const lineColor = tr.side === 'BUY' ? '#06B6D4' : '#E8532A';
       const pnl = tr.floatingPnlUsd;
       const pnlTag =
         typeof pnl === 'number'
-          ? `  ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)}`
+          ? ` ${pnl >= 0 ? '+' : '-'}$${Math.abs(pnl).toFixed(2)} USD`
           : '';
+      const sideLabel = tr.side === 'BUY' ? 'Buy' : 'Sell';
 
       priceLinesRef.current.push(
         series.createPriceLine({
@@ -1036,12 +1045,11 @@ export const CandleChart: React.FC<Props> = ({
           lineWidth: 1,
           lineStyle: LineStyle.Dashed,
           axisLabelVisible: true,
-          title: `${tr.side.toLowerCase()} ${tr.lotSize.toFixed(2)}${pnlTag}`,
+          title: `${sideLabel} @ ${tr.lotSize.toFixed(2)} lot${pnlTag}`,
         }),
       );
 
       if (tr.stopLoss) {
-        const slUsd = computeEstPnlUsd(tr.symbol, tr.side, tr.lotSize, tr.entryPrice, tr.stopLoss);
         priceLinesRef.current.push(
           series.createPriceLine({
             price: tr.stopLoss,
@@ -1049,20 +1057,19 @@ export const CandleChart: React.FC<Props> = ({
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: `sl ${slUsd >= 0 ? '+' : '-'}$${Math.abs(slUsd).toFixed(2)}`,
+            title: `SL @ ${tr.lotSize.toFixed(2)} lot`,
           }),
         );
       }
       if (tr.takeProfit) {
-        const tpUsd = computeEstPnlUsd(tr.symbol, tr.side, tr.lotSize, tr.entryPrice, tr.takeProfit);
         priceLinesRef.current.push(
           series.createPriceLine({
             price: tr.takeProfit,
-            color: '#38BDF8',
+            color: '#2962FF',
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: `tp ${tpUsd >= 0 ? '+' : '-'}$${Math.abs(tpUsd).toFixed(2)}`,
+            title: `TP @ ${tr.lotSize.toFixed(2)} lot`,
           }),
         );
       }
@@ -1166,18 +1173,24 @@ export const CandleChart: React.FC<Props> = ({
     if (mode !== 'native' || !series) return;
 
     const validBid = typeof bid === 'number' && Number.isFinite(bid) ? bid : livePrice;
+    const isAskPrimary = priceBasis === 'ask';
     if (typeof validBid === 'number' && Number.isFinite(validBid)) {
+      const bidColor = isAskPrimary ? 'rgba(148, 163, 184, 0.45)' : '#E8532A';
       if (!bidLineRef.current) {
         bidLineRef.current = series.createPriceLine({
           price: validBid,
-          color: '#94A3B8',
+          color: bidColor,
           lineWidth: 1,
-          lineStyle: LineStyle.Solid,
-          axisLabelVisible: true,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: !isAskPrimary,
           title: '',
         });
       } else {
-        bidLineRef.current.applyOptions({ price: validBid });
+        bidLineRef.current.applyOptions({
+          price: validBid,
+          color: bidColor,
+          axisLabelVisible: !isAskPrimary,
+        });
       }
     } else if (bidLineRef.current) {
       series.removePriceLine(bidLineRef.current);
@@ -1185,17 +1198,22 @@ export const CandleChart: React.FC<Props> = ({
     }
 
     if (typeof ask === 'number' && Number.isFinite(ask)) {
+      const askColor = isAskPrimary ? '#E8532A' : 'rgba(148, 163, 184, 0.45)';
       if (!askLineRef.current) {
         askLineRef.current = series.createPriceLine({
           price: ask,
-          color: '#F23645',
+          color: askColor,
           lineWidth: 1,
-          lineStyle: LineStyle.Solid,
-          axisLabelVisible: true,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: isAskPrimary,
           title: '',
         });
       } else {
-        askLineRef.current.applyOptions({ price: ask });
+        askLineRef.current.applyOptions({
+          price: ask,
+          color: askColor,
+          axisLabelVisible: isAskPrimary,
+        });
       }
     } else if (askLineRef.current) {
       series.removePriceLine(askLineRef.current);
@@ -1207,6 +1225,7 @@ export const CandleChart: React.FC<Props> = ({
     bid,
     ask,
     livePrice,
+    priceBasis,
     chartType,
     indicators.showGrid,
     indicators.rsi,
@@ -1250,9 +1269,28 @@ export const CandleChart: React.FC<Props> = ({
       return;
     }
 
-    // Two-point tools: trendline, ray, fib, rect, long, short, measure
-    if (!draftStart) {
-      setDraftStart(pt);
+    // 3-point tool: ABC Wave
+    if (activeTool === 'abc') {
+      const next = [...draftPoints, pt];
+      if (next.length < 3) {
+        setDraftPoints(next);
+        setDraftCursor(pt);
+        return;
+      }
+      onAddDrawing?.({
+        id: createDrawingId(),
+        tool: 'abc',
+        points: next,
+        color: drawingColor,
+      });
+      setDraftPoints([]);
+      setDraftCursor(null);
+      return;
+    }
+
+    // Two-point tools: infoline, trendline, ray, fib, rect, long, short, measure
+    if (draftPoints.length === 0) {
+      setDraftPoints([pt]);
       setDraftCursor(pt);
       return;
     }
@@ -1260,15 +1298,15 @@ export const CandleChart: React.FC<Props> = ({
     onAddDrawing?.({
       id: createDrawingId(),
       tool: activeTool,
-      points: [draftStart, pt],
+      points: [draftPoints[0], pt],
       color: drawingColor,
     });
-    setDraftStart(null);
+    setDraftPoints([]);
     setDraftCursor(null);
   };
 
   const handleOverlayPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!draftStart || activeTool === 'cursor' || !containerRef.current) return;
+    if (draftPoints.length === 0 || activeTool === 'cursor' || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
     const pt = screenToPoint(e.clientX - rect.left, e.clientY - rect.top);
     if (pt) setDraftCursor(pt);
@@ -1278,7 +1316,7 @@ export const CandleChart: React.FC<Props> = ({
   const beginDrawingDrag = (
     e: React.PointerEvent<SVGElement>,
     drawing: ChartDrawing,
-    mode: 'move' | 'p0' | 'p1' | 'p0x_p1y' | 'p1x_p0y' | 'sl',
+    mode: 'move' | 'p0' | 'p1' | 'p2' | 'p0x_p1y' | 'p1x_p0y' | 'sl',
   ) => {
     if (activeTool !== 'cursor' || !containerRef.current) return;
     e.stopPropagation();
@@ -1344,7 +1382,13 @@ export const CandleChart: React.FC<Props> = ({
           }
           next = { ...orig, points: [curPt, p1], slPrice: nextSl };
         } else if (mode === 'p1') {
-          next = { ...orig, points: [p0, curPt] };
+          if (orig.points.length >= 3) {
+            next = { ...orig, points: [p0, curPt, orig.points[2]] };
+          } else {
+            next = { ...orig, points: [p0, curPt] };
+          }
+        } else if (mode === 'p2' && orig.points.length >= 3) {
+          next = { ...orig, points: [p0, p1, curPt] };
         } else if (mode === 'p0x_p1y') {
           next = {
             ...orig,
@@ -1543,6 +1587,66 @@ export const CandleChart: React.FC<Props> = ({
       );
     }
 
+    // 3-point ABC / Elliott Wave path
+    if (d.tool === 'abc' && d.points.length >= 2) {
+      const pts = d.points.slice(0, 3);
+      const scrPts = pts.map((p) => pointToScreen(p));
+      if (scrPts.some((s) => !s)) return null;
+      const valid = scrPts as ScreenPt[];
+      const polyPoints = valid.map((p) => `${p.x},${p.y}`).join(' ');
+      const labels = ['A', 'B', 'C'];
+      return (
+        <g key={d.id} opacity={isPreview ? 0.85 : 1}>
+          <polyline
+            points={polyPoints}
+            fill="none"
+            stroke="transparent"
+            strokeWidth={22}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <polyline
+            points={polyPoints}
+            fill="none"
+            stroke={d.color}
+            strokeWidth={strokeW}
+            strokeDasharray={dash}
+            strokeLinejoin="round"
+            className="pointer-events-none"
+          />
+          {valid.map((sp, i) => {
+            const labelOffsetY = i === 1 ? -11 : 15;
+            return (
+              <g key={`${d.id}-pt-${i}`}>
+                {!isSel && (
+                  <circle cx={sp.x} cy={sp.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.7} className="pointer-events-none" />
+                )}
+                <text
+                  x={sp.x}
+                  y={sp.y + labelOffsetY}
+                  textAnchor="middle"
+                  fill="#F8FAFC"
+                  fontSize={10.5}
+                  fontWeight={700}
+                  fontFamily="JetBrains Mono, monospace"
+                  className="pointer-events-none"
+                >
+                  {labels[i]}
+                </text>
+              </g>
+            );
+          })}
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', valid[0].x, valid[0].y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {valid[1] && renderResizeHandle('h1', valid[1].x, valid[1].y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p1'))}
+              {valid[2] && renderResizeHandle('h2', valid[2].x, valid[2].y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p2'))}
+            </>
+          )}
+        </g>
+      );
+    }
+
     // Two-point drawings
     if (d.points.length < 2) return null;
     const p1 = d.points[0];
@@ -1550,6 +1654,66 @@ export const CandleChart: React.FC<Props> = ({
     const s1 = pointToScreen(p1);
     const s2 = pointToScreen(p2);
     if (!s1 || !s2) return null;
+
+    if (d.tool === 'infoline') {
+      const pips = (p2.price - p1.price) / pipUnit;
+      const pct = p1.price > 0 ? ((p2.price - p1.price) / p1.price) * 100 : 0;
+      const bars = Math.max(0, Math.round(Math.abs(p2.time - p1.time) / stepSec));
+      const mx = (s1.x + s2.x) / 2;
+      const my = (s1.y + s2.y) / 2;
+      return (
+        <g key={d.id} opacity={isPreview ? 0.85 : 1}>
+          <line
+            x1={s1.x}
+            y1={s1.y}
+            x2={s2.x}
+            y2={s2.y}
+            stroke="transparent"
+            strokeWidth={22}
+            className={hitCls}
+            onPointerDown={(e) => beginDrawingDrag(e, d, 'move')}
+          />
+          <line x1={s1.x} y1={s1.y} x2={s2.x} y2={s2.y} stroke={d.color} strokeWidth={strokeW} strokeDasharray={dash} className="pointer-events-none" />
+          <rect
+            x={mx - 60}
+            y={my - 28}
+            width={120}
+            height={22}
+            rx={5}
+            fill="rgba(19, 23, 34, 0.94)"
+            stroke={d.color}
+            strokeWidth={1.1}
+            className="pointer-events-none"
+          />
+          <text
+            x={mx}
+            y={my - 14}
+            textAnchor="middle"
+            fill="#F8FAFC"
+            fontSize={9.2}
+            fontWeight={700}
+            fontFamily="JetBrains Mono, monospace"
+            className="pointer-events-none"
+          >
+            {pips >= 0 ? '+' : ''}
+            {pips.toFixed(1)}p · {pct >= 0 ? '+' : ''}
+            {pct.toFixed(2)}% · {bars}b
+          </text>
+          {!isSel && (
+            <>
+              <circle cx={s1.x} cy={s1.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} className="pointer-events-none" />
+              <circle cx={s2.x} cy={s2.y} r={3.5} fill="#0A0D12" stroke={d.color} strokeWidth={1.8} className="pointer-events-none" />
+            </>
+          )}
+          {isSel && (
+            <>
+              {renderResizeHandle('h0', s1.x, s1.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p0'))}
+              {renderResizeHandle('h1', s2.x, s2.y, d.color, 'cursor-move', (e) => beginDrawingDrag(e, d, 'p1'))}
+            </>
+          )}
+        </g>
+      );
+    }
 
     if (d.tool === 'trendline') {
       return (
@@ -1865,13 +2029,156 @@ export const CandleChart: React.FC<Props> = ({
     );
   }
 
+  // Compute blue dashed UTC day separators & ASIA/LONDON/NY killzone session bands
+  const renderSessionOverlays = () => {
+    const plotW = Math.max(0, overlaySize.w - 58);
+    const paneH = overlaySize.paneH;
+    const sorted = sortedCandlesRef.current;
+    if (mode !== 'native' || plotW <= 10 || paneH <= 20 || sorted.length < 3) return null;
+    if (!indicators.dayBreaks && !indicators.killzones) return null;
+    if (timeframe === '1D') return null;
+
+    const elements: React.ReactNode[] = [];
+    const seenDays = new Set<string>();
+    const activeBoxes: Array<{
+      key: string;
+      label: string;
+      color: string;
+      x1: number;
+      x2: number;
+      yHigh: number;
+      yLow: number;
+    }> = [];
+    let currentBox: {
+      dayKey: string;
+      name: 'ASIA' | 'LON' | 'NY';
+      color: string;
+      startTime: number;
+      endTime: number;
+      high: number;
+      low: number;
+    } | null = null;
+
+    const flushBox = () => {
+      if (!currentBox) return;
+      const sx1 = pointToScreen({ time: currentBox.startTime, price: currentBox.high });
+      const sx2 = pointToScreen({ time: currentBox.endTime, price: currentBox.low });
+      if (sx1 && sx2 && sx2.x >= -10 && sx1.x <= plotW + 10) {
+        activeBoxes.push({
+          key: `${currentBox.dayKey}_${currentBox.name}`,
+          label: currentBox.name,
+          color: currentBox.color,
+          x1: Math.max(0, sx1.x),
+          x2: Math.min(plotW, Math.max(sx1.x + 3, sx2.x)),
+          yHigh: Math.min(sx1.y, sx2.y),
+          yLow: Math.max(sx1.y, sx2.y),
+        });
+      }
+      currentBox = null;
+    };
+
+    for (let i = 0; i < sorted.length; i++) {
+      const c = sorted[i];
+      const d = new Date(c.time * 1000);
+      const dayKey = `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`;
+      const utcH = d.getUTCHours();
+
+      if (indicators.dayBreaks && !seenDays.has(dayKey)) {
+        seenDays.add(dayKey);
+        if (i > 0) {
+          const pt = pointToScreen({ time: c.time, price: c.close });
+          if (pt && pt.x >= 0 && pt.x <= plotW) {
+            elements.push(
+              <line
+                key={`day_${dayKey}`}
+                x1={pt.x}
+                y1={0}
+                x2={pt.x}
+                y2={paneH}
+                stroke="rgba(59, 130, 246, 0.55)"
+                strokeWidth={1}
+                strokeDasharray="4 4"
+                className="pointer-events-none"
+              />,
+            );
+          }
+        }
+      }
+
+      if (indicators.killzones && (timeframe === '1m' || timeframe === '5m' || timeframe === '15m' || timeframe === '1H')) {
+        let sess: 'ASIA' | 'LON' | 'NY' | null = null;
+        let color = 'rgba(148, 163, 184, 0.14)';
+        if (utcH >= 0 && utcH < 5) {
+          sess = 'ASIA';
+          color = 'rgba(56, 189, 248, 0.08)';
+        } else if (utcH >= 7 && utcH < 10) {
+          sess = 'LON';
+          color = 'rgba(16, 185, 129, 0.08)';
+        } else if (utcH >= 12 && utcH < 15) {
+          sess = 'NY';
+          color = 'rgba(245, 158, 11, 0.08)';
+        }
+
+        if (sess) {
+          if (currentBox && currentBox.dayKey === dayKey && currentBox.name === sess) {
+            currentBox.endTime = c.time;
+            currentBox.high = Math.max(currentBox.high, c.high);
+            currentBox.low = Math.min(currentBox.low, c.low);
+          } else {
+            flushBox();
+            currentBox = {
+              dayKey,
+              name: sess,
+              color,
+              startTime: c.time,
+              endTime: c.time,
+              high: c.high,
+              low: c.low,
+            };
+          }
+        } else {
+          flushBox();
+        }
+      }
+    }
+    flushBox();
+
+    for (const bx of activeBoxes) {
+      const boxH = Math.max(6, bx.yLow - bx.yHigh);
+      const stroke =
+        bx.label === 'ASIA'
+          ? 'rgba(56, 189, 248, 0.35)'
+          : bx.label === 'LON'
+            ? 'rgba(16, 185, 129, 0.35)'
+            : 'rgba(245, 158, 11, 0.35)';
+      elements.push(
+        <g key={bx.key} className="pointer-events-none">
+          <rect x={bx.x1} y={bx.yHigh} width={Math.max(4, bx.x2 - bx.x1)} height={boxH} fill={bx.color} stroke={stroke} strokeWidth={0.75} />
+          {bx.x2 - bx.x1 > 20 && (
+            <text x={bx.x1 + 3} y={Math.max(10, bx.yHigh - 3)} fill={stroke} fontSize={8.5} fontWeight={700} fontFamily="JetBrains Mono, monospace">
+              {bx.label}
+            </text>
+          )}
+        </g>,
+      );
+    }
+
+    return elements;
+  };
+
   const isDrawingActive = activeTool !== 'cursor';
   const previewDrawing: ChartDrawing | null =
-    draftStart && draftCursor && isDrawingActive && activeTool !== 'hline' && activeTool !== 'hray' && activeTool !== 'vline' && activeTool !== 'text'
+    draftPoints.length > 0 &&
+    draftCursor &&
+    isDrawingActive &&
+    activeTool !== 'hline' &&
+    activeTool !== 'hray' &&
+    activeTool !== 'vline' &&
+    activeTool !== 'text'
       ? {
           id: '__preview__',
           tool: activeTool,
-          points: [draftStart, draftCursor],
+          points: [...draftPoints, draftCursor],
           color: drawingColor,
         }
       : null;
@@ -1880,7 +2187,7 @@ export const CandleChart: React.FC<Props> = ({
     <div className={`relative w-full ${heightClass} overflow-hidden bg-[#0A0D12]`} data-tick={renderTick}>
       <div ref={containerRef} className="w-full h-full" />
 
-      {/* Synchronized Interactive SVG Drawing Overlay clipped to Main Price Pane */}
+      {/* Synchronized Interactive SVG Drawing + Killzone Overlay clipped to Main Price Pane */}
       {overlaySize.w > 0 && overlaySize.paneH > 0 && (
         <svg
           width={overlaySize.w}
@@ -1901,6 +2208,7 @@ export const CandleChart: React.FC<Props> = ({
             </clipPath>
           </defs>
           <g clipPath="url(#usyfx-main-pane-clip)">
+            {renderSessionOverlays()}
             {drawings.map((d) => renderDrawingSvg(d, false))}
             {previewDrawing && renderDrawingSvg(previewDrawing, true)}
           </g>

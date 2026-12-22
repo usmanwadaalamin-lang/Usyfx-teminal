@@ -22,8 +22,8 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Usy FX Academy',
-          short_name: 'Usy FX',
+          name: 'Savannah',
+          short_name: 'Savannah',
           description:
             'Nigerian mobile-first Forex education, demo trading competition, AI mentorship, community chat, and VTU platform.',
           theme_color: '#0B1120',

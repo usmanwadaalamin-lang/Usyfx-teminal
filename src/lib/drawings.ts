@@ -1,5 +1,6 @@
 export type DrawingToolType =
   | 'cursor'
+  | 'infoline'
   | 'trendline'
   | 'ray'
   | 'hline'
@@ -7,6 +8,7 @@ export type DrawingToolType =
   | 'vline'
   | 'fib'
   | 'rect'
+  | 'abc'
   | 'long'
   | 'short'
   | 'measure'
@@ -47,16 +49,18 @@ export const FIB_LEVELS = [
 
 export const TOOL_META: Record<
   DrawingToolType,
-  { label: string; pointsNeeded: 0 | 1 | 2; hint: string }
+  { label: string; pointsNeeded: 0 | 1 | 2 | 3; hint: string }
 > = {
   cursor: { label: 'Cursor', pointsNeeded: 0, hint: '' },
+  infoline: { label: 'Info Line', pointsNeeded: 2, hint: 'Tap start & end to show pips & bars' },
   trendline: { label: 'Trend Line', pointsNeeded: 2, hint: 'Tap start & end points' },
-  ray: { label: 'Trend Ray', pointsNeeded: 2, hint: 'Tap origin & direction' },
+  ray: { label: 'Extended Ray', pointsNeeded: 2, hint: 'Tap origin & direction' },
   hline: { label: 'Horizontal Line', pointsNeeded: 1, hint: 'Tap chart to place S/R line' },
   hray: { label: 'Horizontal Ray', pointsNeeded: 1, hint: 'Tap chart to start ray' },
   vline: { label: 'Vertical Line', pointsNeeded: 1, hint: 'Tap chart to mark time' },
   fib: { label: 'Fib Retracement', pointsNeeded: 2, hint: 'Tap swing high/low & end' },
   rect: { label: 'Zone / OB Box', pointsNeeded: 2, hint: 'Tap opposite corners of zone' },
+  abc: { label: 'ABC Wave', pointsNeeded: 3, hint: 'Tap points A, B, and C' },
   long: { label: 'Long Position', pointsNeeded: 2, hint: 'Tap entry, then TP target' },
   short: { label: 'Short Position', pointsNeeded: 2, hint: 'Tap entry, then TP target' },
   measure: { label: 'Price Ruler', pointsNeeded: 2, hint: 'Tap start & end to measure pips' },

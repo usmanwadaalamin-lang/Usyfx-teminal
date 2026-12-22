@@ -132,6 +132,17 @@ export interface IssuedPropAccount {
   isMirrored?: boolean;
   createdAt: string;
   lastLoginAt: string | null;
+  updatedAt?: string;
+  currentBalance?: number;
+  dailyStartBalance?: number;
+  openPositions?: ServerDemoTrade[];
+  pendingOrders?: ServerDemoTrade[];
+  tradeHistory?: ServerDemoTrade[];
+  phase?: ServerChallengePhase;
+  challengeStatus?: 'ACTIVE' | 'PASSED' | 'FAILED';
+  breachReason?: 'MAX_DAILY_LOSS' | 'MAX_DRAWDOWN' | null;
+  tradingDays?: string[];
+  fundedAt?: string | null;
   rules: PropAccountRules;
 }
 
@@ -151,6 +162,7 @@ export interface UserLedger {
   propRules?: PropAccountRules;
   challengeAccountSize?: number;
   challengePhase?: ServerChallengePhase;
+  challengeStartedAt?: string | null;
   breachReason?: 'MAX_DAILY_LOSS' | 'MAX_DRAWDOWN' | null;
   dailyStartDate?: string;
   dailyStartEquityUsd?: number;
@@ -336,6 +348,84 @@ function scheduleBackgroundFlush(): void {
   }, 150);
 }
 
+function syncIssuedAccountSnapshot(user: UserLedger): string | null {
+  if (!storeCache) return null;
+  const loginKey = (user.loginId || '').trim().toUpperCase();
+  if (!loginKey) return null;
+  const acct = storeCache.issuedAccounts[loginKey];
+  if (!acct) return null;
+
+  ensurePropFirmDefaults(user);
+  const phase = user.challengePhase || 'PHASE_1';
+  const challengeStatus: 'ACTIVE' | 'PASSED' | 'FAILED' =
+    acct.status === 'suspended' || phase === 'BREACHED'
+      ? 'FAILED'
+      : phase === 'FUNDED'
+        ? 'PASSED'
+        : 'ACTIVE';
+
+  acct.currentBalance = Number(user.demoBalanceUsd.toFixed(2));
+  acct.dailyStartBalance = Number(
+    (user.dailyStartEquityUsd ?? user.challengeAccountSize ?? acct.accountSize).toFixed(2),
+  );
+  acct.openPositions = user.demoTrades.filter((t) => t.status === 'open');
+  acct.pendingOrders = user.demoTrades.filter((t) => t.status === 'pending');
+  acct.tradeHistory = user.demoTrades
+    .filter((t) => t.status === 'closed' || t.status === 'cancelled')
+    .slice(0, MAX_CLOSED_TRADES_KEPT);
+  acct.phase = phase;
+  acct.challengeStatus = challengeStatus;
+  acct.breachReason = user.breachReason || null;
+  acct.tradingDays = Array.isArray(user.tradingDays) ? [...user.tradingDays] : [];
+  acct.fundedAt = user.fundedAt || null;
+  acct.updatedAt = new Date().toISOString();
+  return loginKey;
+}
+
+function hydrateLedgerFromIssuedAccount(acct: IssuedPropAccount): UserLedger {
+  const initialSize = acct.accountSize || 10000;
+  const savedBalance =
+    typeof acct.currentBalance === 'number' && Number.isFinite(acct.currentBalance)
+      ? acct.currentBalance
+      : initialSize;
+  const savedDailyStart =
+    typeof acct.dailyStartBalance === 'number' && Number.isFinite(acct.dailyStartBalance)
+      ? acct.dailyStartBalance
+      : savedBalance;
+  const openPos = Array.isArray(acct.openPositions) ? acct.openPositions : [];
+  const pending = Array.isArray(acct.pendingOrders) ? acct.pendingOrders : [];
+  const history = Array.isArray(acct.tradeHistory) ? acct.tradeHistory : [];
+  const phase: ServerChallengePhase = acct.phase || 'PHASE_1';
+  return {
+    uid: acct.accountId,
+    displayName: `${acct.traderName} (${acct.loginId})`,
+    email: acct.traderEmail || '',
+    walletBalanceNgn: 0,
+    isVIP: true,
+    vipActivatedAt: acct.createdAt,
+    leverage: 100,
+    loginId: acct.loginId,
+    competitionName: acct.competitionName,
+    partnerId: acct.partnerId || DEFAULT_PARTNER_ID,
+    partnerName: acct.partnerName || DEFAULT_PARTNER_NAME,
+    isPropAccount: true,
+    propRules: acct.rules || DEFAULT_RULES,
+    challengeAccountSize: initialSize,
+    challengePhase: phase,
+    challengeStartedAt: acct.createdAt,
+    breachReason: acct.breachReason || null,
+    dailyStartDate: todayUtcKey(),
+    dailyStartEquityUsd: savedDailyStart,
+    tradingDays: Array.isArray(acct.tradingDays) ? [...acct.tradingDays] : [],
+    fundedAt: acct.fundedAt || null,
+    equityCurve: [{ time: acct.updatedAt || acct.createdAt, equity: savedBalance }],
+    demoBalanceUsd: savedBalance,
+    demoTrades: [...openPos, ...pending, ...history],
+    transactions: [],
+    vtuOrders: [],
+  };
+}
+
 function markDirty(opts: {
   userUid?: string;
   accountLoginId?: string;
@@ -345,7 +435,14 @@ function markDirty(opts: {
   deletePendingIntentRef?: string;
   eventId?: string;
 }): void {
-  if (opts.userUid) dirtyUsers.add(opts.userUid);
+  if (opts.userUid) {
+    dirtyUsers.add(opts.userUid);
+    const user = storeCache?.users[opts.userUid];
+    if (user && (user.isPropAccount || user.loginId)) {
+      const syncedLoginId = syncIssuedAccountSnapshot(user);
+      if (syncedLoginId) dirtyAccounts.add(syncedLoginId);
+    }
+  }
   if (opts.accountLoginId) dirtyAccounts.add(opts.accountLoginId);
   if (opts.partnerId) dirtyPartners.add(opts.partnerId);
   if (opts.processedRef) dirtyProcessedRefs.add(opts.processedRef);
@@ -625,6 +722,8 @@ export async function refreshIssuedAccountFromFirestore(
     if (!Array.isArray(lData.vtuOrders)) lData.vtuOrders = [];
     ensurePropFirmDefaults(lData);
     store.users[data.accountId] = lData;
+  } else {
+    store.users[data.accountId] = hydrateLedgerFromIssuedAccount(data);
   }
   return data;
 }
@@ -687,6 +786,13 @@ export function getOrCreateUserLedger(
 ): UserLedger {
   const store = ensureStore();
   if (!store.users[uid]) {
+    if (uid.startsWith('prop_')) {
+      const issued = Object.values(store.issuedAccounts).find((a) => a.accountId === uid);
+      if (issued) {
+        store.users[uid] = hydrateLedgerFromIssuedAccount(issued);
+        return store.users[uid];
+      }
+    }
     const today = todayUtcKey();
     store.users[uid] = {
       uid,
@@ -970,7 +1076,7 @@ export function closeDemoTrade(
   return trade;
 }
 
-export const ALLOWED_CHALLENGE_SIZES = [5000, 10000, 25000, 50000, 100000] as const;
+export const ALLOWED_CHALLENGE_SIZES = [1000, 5000, 10000, 25000, 50000, 100000] as const;
 
 export function getPropFirmStatus(user: UserLedger, currentEquityUsd: number) {
   ensurePropFirmDefaults(user);
@@ -1003,6 +1109,10 @@ export function getPropFirmStatus(user: UserLedger, currentEquityUsd: number) {
     breachReason: user.breachReason || null,
     profitTargetPct,
     profitTargetUsd,
+    phase1TargetPct: rules.profitTargetPct,
+    phase2TargetPct: rules.phase2TargetPct,
+    maxDailyLossPct: rules.maxDailyLossPct,
+    maxDrawdownPct: rules.maxDrawdownPct,
     dailyStartEquityUsd: Number(dailyStartEquityUsd.toFixed(2)),
     dailyLossLimitUsd,
     dailyLossUsedUsd,
@@ -1011,8 +1121,14 @@ export function getPropFirmStatus(user: UserLedger, currentEquityUsd: number) {
     tradingDaysCount,
     minTradingDays,
     fundedAt: user.fundedAt || null,
+    startedAt:
+      user.challengeStartedAt ||
+      (user.equityCurve && user.equityCurve[0]?.time) ||
+      user.dailyStartDate ||
+      null,
     equityCurve: (user.equityCurve || []).slice(-30),
     competitionName: user.competitionName || undefined,
+    partnerName: user.partnerName || undefined,
   };
 }
 
@@ -1052,7 +1168,7 @@ function queueAutoMirrorEventForTrade(
 function liquidateAllOpenPositions(
   user: UserLedger,
   quoteMap: Record<string, { bid: number; ask: number; price: number }>,
-  reason: 'STOP_OUT',
+  reason: 'STOP_OUT' | 'TP',
 ): void {
   const nowIso = new Date().toISOString();
   for (const tr of user.demoTrades) {
@@ -1246,7 +1362,7 @@ export function evaluateMarketTriggers(
           user.fundedAt = new Date().toISOString();
           user.equityCurve!.push({ time: new Date().toISOString(), equity });
         } else {
-          liquidateAllOpenPositions(user, quoteMap, 'STOP_OUT');
+          liquidateAllOpenPositions(user, quoteMap, 'TP');
           user.challengePhase = 'PHASE_2';
           user.demoBalanceUsd = accountSize;
           user.dailyStartEquityUsd = accountSize;
@@ -1285,6 +1401,7 @@ export function startPropFirmChallenge(uid: string, requestedSize?: number): Use
   const nowIso = new Date().toISOString();
   user.challengeAccountSize = size;
   user.challengePhase = 'PHASE_1';
+  user.challengeStartedAt = nowIso;
   user.breachReason = null;
   user.dailyStartDate = todayUtcKey();
   user.dailyStartEquityUsd = size;
@@ -1400,9 +1517,16 @@ function hashPasswordScrypt(password: string, salt: string): string {
 function normalizeLoginPrefix(raw?: string): string {
   const cleaned = (raw || 'UFX')
     .toUpperCase()
-    .replace(/[^A-Z]/g, '')
-    .slice(0, 5);
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
   return cleaned.length >= 2 ? cleaned : 'UFX';
+}
+
+export function normalizeCustomLoginId(raw?: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toUpperCase();
+  if (!/^[A-Z0-9]{2,6}-[A-Z0-9]{3,16}$/.test(cleaned)) return null;
+  return cleaned;
 }
 
 function generateLoginId(
@@ -1410,8 +1534,11 @@ function generateLoginId(
   prefixRaw?: string,
 ): string {
   const prefix = normalizeLoginPrefix(prefixRaw);
+  const useSevenDigits = prefix !== 'UFX';
+  const minVal = useSevenDigits ? 1000000 : 100000;
+  const maxVal = useSevenDigits ? 9999999 : 999999;
   for (let i = 0; i < 20; i += 1) {
-    const digits = crypto.randomInt(100000, 999999);
+    const digits = crypto.randomInt(minVal, maxVal);
     const id = `${prefix}-${digits}`;
     if (!existing[id]) return id;
   }
@@ -1435,9 +1562,19 @@ export interface IssuePropAccountInput {
   partnerId?: string;
   partnerName?: string;
   loginPrefix?: string;
+  customLoginId?: string;
   paymentReference?: string | null;
   customPassword?: string;
   rules?: Partial<PropAccountRules>;
+}
+
+export class PropAccountInputError extends Error {
+  public readonly statusCode: number;
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.name = 'PropAccountInputError';
+    this.statusCode = statusCode;
+  }
 }
 
 export function issuePropFirmAccount(input: IssuePropAccountInput): {
@@ -1499,7 +1636,34 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     ),
   };
 
-  const loginId = generateLoginId(store.issuedAccounts, input.loginPrefix);
+  let loginId: string;
+  if (typeof input.customLoginId === 'string' && input.customLoginId.trim()) {
+    const normalized = normalizeCustomLoginId(input.customLoginId);
+    if (!normalized) {
+      throw new PropAccountInputError(
+        'customLoginId must match format PREFIX-ID (e.g. SF5-9124178).',
+        400,
+      );
+    }
+    const existingById = store.issuedAccounts[normalized];
+    if (existingById) {
+      if (cleanRef && existingById.paymentReference === cleanRef) {
+        return {
+          alreadyProvisioned: true,
+          loginId: existingById.loginId,
+          password: null,
+          account: existingById,
+        };
+      }
+      throw new PropAccountInputError(
+        `Login ID ${normalized} is already assigned to another account.`,
+        409,
+      );
+    }
+    loginId = normalized;
+  } else {
+    loginId = generateLoginId(store.issuedAccounts, input.loginPrefix);
+  }
   const plainPassword =
     typeof input.customPassword === 'string' && input.customPassword.trim().length >= 6
       ? input.customPassword.trim().slice(0, 64)
@@ -1535,6 +1699,17 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     isMirrored: false,
     createdAt: nowIso,
     lastLoginAt: null,
+    updatedAt: nowIso,
+    currentBalance: safeSize,
+    dailyStartBalance: safeSize,
+    openPositions: [],
+    pendingOrders: [],
+    tradeHistory: [],
+    phase: 'PHASE_1',
+    challengeStatus: 'ACTIVE',
+    breachReason: null,
+    tradingDays: [],
+    fundedAt: null,
     rules,
   };
 
@@ -1555,6 +1730,7 @@ export function issuePropFirmAccount(input: IssuePropAccountInput): {
     propRules: rules,
     challengeAccountSize: safeSize,
     challengePhase: 'PHASE_1',
+    challengeStartedAt: nowIso,
     breachReason: null,
     dailyStartDate: todayUtcKey(),
     dailyStartEquityUsd: safeSize,

@@ -20,7 +20,7 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error('Usy FX Academy UI ErrorBoundary:', error, errorInfo);
+    console.error('Savannah UI ErrorBoundary:', error, errorInfo);
   }
 
   public render() {
@@ -35,7 +35,7 @@ export class ErrorBoundary extends Component<Props, State> {
               onClick={() => window.location.reload()}
               className="w-full min-h-[44px] rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-emerald-400 transition"
             >
-              Reload Usy FX Academy
+              Reload Savannah
             </button>
           </div>
         </div>

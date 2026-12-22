@@ -10,6 +10,7 @@ import {
   DEFAULT_PARTNER_ID,
   DEFAULT_PARTNER_NAME,
   MIN_TRADE_HOLD_SECONDS,
+  PropAccountInputError,
   type TradeMirrorEvent,
   addDemoTrade,
   authenticatePropFirmPartnerSecret,
@@ -36,6 +37,7 @@ import {
   listTradeMirrorEvents,
   markTradeEventTelegramSent,
   modifyDemoTradeLevels,
+  normalizeCustomLoginId,
   recordTradeMirrorEvent,
   refreshIssuedAccountFromFirestore,
   resetDemoAccount,
@@ -86,7 +88,8 @@ if (!CONFIGURED_SESSION_SECRET) {
 }
 const SESSION_SIGNING_KEY =
   CONFIGURED_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
-const PROP_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const PROP_SESSION_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const PROP_SESSION_COOKIE = 'savannah_session';
 const LOGIN_RATE_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 8;
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -136,6 +139,62 @@ function verifyPropSessionToken(token: string): { accountId: string; loginId: st
   }
 }
 
+function readCookie(req: Request, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function setPropSessionCookie(res: Response, token: string): void {
+  const maxAgeSec = Math.floor(PROP_SESSION_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `${PROP_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`,
+  );
+}
+
+function clearPropSessionCookie(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${PROP_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`,
+  );
+}
+
+function verifyCookieMutationOrigin(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (typeof req.headers['x-requested-with'] === 'string' && req.headers['x-requested-with'].trim()) {
+    return true;
+  }
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (!origin) return false;
+  const expectedHostRaw =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : typeof req.headers.host === 'string'
+        ? req.headers.host.trim()
+        : '';
+  if (!expectedHostRaw) return false;
+  try {
+    return new URL(origin).host.toLowerCase() === expectedHostRaw.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function safeSecretEqual(provided: string, expected: string): boolean {
   const a = Buffer.from(provided);
   const b = Buffer.from(expected);
@@ -175,19 +234,39 @@ interface AuthedRequest extends Request {
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization || '';
   const match = header.match(/^Bearer\s+(.+)$/i);
-  if (!match) {
-    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+  const cookieToken = readCookie(req, PROP_SESSION_COOKIE);
+  const fromCookie = !match && Boolean(cookieToken);
+  const rawToken = match ? match[1].trim() : cookieToken ? cookieToken.trim() : '';
+
+  if (!rawToken) {
+    res.status(401).json({ error: 'Authentication required. Please log in with your Login ID and Password.' });
     return;
   }
-  const rawToken = match[1].trim();
+  if (rawToken.startsWith('prac.')) {
+    res.status(401).json({ error: 'Guest practice sessions are disabled. Please log in with your Login ID and Password.' });
+    return;
+  }
   if (rawToken.startsWith('ufx.')) {
+    if (fromCookie && !verifyCookieMutationOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin session request rejected.' });
+      return;
+    }
     const verified = verifyPropSessionToken(rawToken);
     if (!verified) {
+      clearPropSessionCookie(res);
       res.status(401).json({ error: 'Competition session expired. Please log in again.' });
       return;
     }
-    const issued = getIssuedPropFirmAccountById(verified.accountId);
+    let issued = getIssuedPropFirmAccountById(verified.accountId);
+    if (!issued) {
+      try {
+        issued = await refreshIssuedAccountFromFirestore(verified.loginId);
+      } catch (err) {
+        console.error('Firestore refresh in requireAuth failed:', err);
+      }
+    }
     if (!issued || issued.status === 'suspended') {
+      clearPropSessionCookie(res);
       res.status(403).json({ error: 'Competition account is unavailable or suspended.' });
       return;
     }
@@ -223,7 +302,11 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
 async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization || '';
   const match = header.match(/^Bearer\s+(.+)$/i);
-  if (!match || match[1].trim().startsWith('ufx.')) {
+  if (
+    !match ||
+    match[1].trim().startsWith('ufx.') ||
+    match[1].trim().startsWith('prac.')
+  ) {
     res.status(401).json({ error: 'Admin Google sign-in required.' });
     return;
   }
@@ -268,8 +351,13 @@ async function startServer() {
       const qMap = Object.fromEntries(
         quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
       );
-      evaluateMarketTriggers(qMap);
+      const mutated = evaluateMarketTriggers(qMap);
       flushAutoMirrorEvents();
+      if (mutated) {
+        void flushLedgerWrites().catch((err) => {
+          console.error('Failed to flush trigger updates:', err);
+        });
+      }
       res.json({ quotes, timestamp: Date.now() });
     } catch (err) {
       console.error('Market quotes error:', err);
@@ -289,16 +377,37 @@ async function startServer() {
     }
   });
 
+  // Guest auto-created $10,000 practice sessions are permanently disabled
+  app.post('/api/competition/quick-session', (_req, res) => {
+    res.status(410).json({
+      error: 'Guest practice accounts are disabled. Please log in with your Login ID and Password.',
+    });
+  });
+
   // Authenticated Live-Market Account & Competition Ledger
   app.get('/api/account/summary', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
+      if (user.isPropAccount && user.loginId) {
+        try {
+          await refreshIssuedAccountFromFirestore(user.loginId);
+        } catch (err) {
+          console.error('Firestore refresh on account summary failed:', err);
+        }
+      }
       const quotes = await getLiveMarketQuotes();
       const qMap = Object.fromEntries(
         quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
       );
-      evaluateMarketTriggers(qMap);
+      const mutated = evaluateMarketTriggers(qMap);
       flushAutoMirrorEvents();
+      if (mutated) {
+        try {
+          await flushLedgerWrites();
+        } catch (err) {
+          console.error('Failed to flush trigger state on account summary:', err);
+        }
+      }
 
       const ledger = getOrCreateUserLedger(user.uid, user.name, user.email);
       const quoteMap = Object.fromEntries(quotes.map((q) => [q.symbol, q]));
@@ -333,6 +442,7 @@ async function startServer() {
         displayName: ledger.displayName,
         loginId: ledger.loginId || null,
         competitionName: ledger.competitionName || null,
+        partnerName: ledger.partnerName || null,
         isPropAccount: Boolean(ledger.isPropAccount),
         walletBalanceNgn: ledger.walletBalanceNgn,
         isVIP: ledger.isVIP,
@@ -401,8 +511,14 @@ async function startServer() {
 
     const ledger = getOrCreateUserLedger(user.uid, user.name, user.email);
     if (ledger.challengePhase === 'BREACHED') {
+      const reasonText =
+        ledger.breachReason === 'MAX_DAILY_LOSS'
+          ? 'Max Daily Loss rule breached'
+          : 'Max Drawdown rule breached';
       res.status(400).json({
-        error: 'Prop Firm challenge breached. Start a new evaluation in the Compete tab to continue trading.',
+        error: user.isPropAccount
+          ? `Account closed automatically (${reasonText}). Trading is disabled on this account.`
+          : `Prop Firm challenge breached (${reasonText}). Start a new evaluation in the Compete tab to continue trading.`,
       });
       return;
     }
@@ -509,6 +625,12 @@ async function startServer() {
       return;
     }
     const ledger = getOrCreateUserLedger(user.uid, user.name, user.email);
+    if (ledger.challengePhase === 'BREACHED') {
+      res.status(400).json({
+        error: 'Account closed due to a prop firm rule breach. Orders can no longer be modified.',
+      });
+      return;
+    }
     const existing = ledger.demoTrades.find(
       (t) => t.id === tradeId && (t.status === 'open' || t.status === 'pending'),
     );
@@ -764,26 +886,35 @@ async function startServer() {
     }
   });
 
-  // External Registration / Payment App Provisioning Endpoint (Server-to-Server Secret Auth)
-  app.post('/api/propfirm/provision', async (req: Request, res: Response) => {
+  function authenticatePropFirmSecret(
+    req: Request,
+    res: Response,
+  ): {
+    isMaster: boolean;
+    partnerId: string;
+    partnerName: string;
+    loginPrefix: string;
+    defaultCompName: string;
+  } | null {
     const configuredMasterSecret = (process.env.PROPFIRM_API_SECRET || '').trim();
     const anyPartnerConfigured = hasAnyActivePartner();
     if (!configuredMasterSecret && !anyPartnerConfigured) {
       res.status(503).json({
         error: 'No provisioning secret or active partner app is configured on this server yet.',
       });
-      return;
+      return null;
     }
-    const headerSecret = typeof req.headers['x-propfirm-secret'] === 'string'
-      ? req.headers['x-propfirm-secret'].trim()
-      : '';
+    const headerSecret =
+      typeof req.headers['x-propfirm-secret'] === 'string'
+        ? req.headers['x-propfirm-secret'].trim()
+        : '';
     const authHeader = req.headers.authorization || '';
     const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
     const provided = headerSecret || (bearerMatch ? bearerMatch[1].trim() : '');
 
     if (!provided) {
       res.status(401).json({ error: 'Provisioning secret header (x-propfirm-secret) is required.' });
-      return;
+      return null;
     }
 
     const matchedPartner = authenticatePropFirmPartnerSecret(provided);
@@ -794,15 +925,64 @@ async function startServer() {
 
     if (!matchedPartner && !matchedMaster) {
       res.status(401).json({ error: 'Invalid or revoked provisioning secret.' });
-      return;
+      return null;
     }
 
-    const resolvedPartnerId = matchedPartner ? matchedPartner.id : DEFAULT_PARTNER_ID;
-    const resolvedPartnerName = matchedPartner ? matchedPartner.name : DEFAULT_PARTNER_NAME;
-    const resolvedPrefix = matchedPartner ? matchedPartner.loginPrefix : 'UFX';
-    const defaultCompName = matchedPartner
-      ? matchedPartner.defaultCompetitionName
-      : 'Usy FX Competition';
+    return {
+      isMaster: matchedMaster,
+      partnerId: matchedPartner ? matchedPartner.id : DEFAULT_PARTNER_ID,
+      partnerName: matchedPartner ? matchedPartner.name : DEFAULT_PARTNER_NAME,
+      loginPrefix: matchedPartner ? matchedPartner.loginPrefix : 'UFX',
+      defaultCompName: matchedPartner ? matchedPartner.defaultCompetitionName : 'Usy FX Competition',
+    };
+  }
+
+  function buildTerminalUrl(req: Request, loginId: string): string {
+    const configuredAppUrl = (process.env.APP_URL || '').trim();
+    let origin = '';
+    if (configuredAppUrl) {
+      try {
+        const parsed = new URL(configuredAppUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          origin = parsed.origin;
+        }
+      } catch {
+        origin = '';
+      }
+    }
+    if (!origin) {
+      const forwardedProto =
+        typeof req.headers['x-forwarded-proto'] === 'string'
+          ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+          : '';
+      const proto = forwardedProto === 'https' || req.secure ? 'https' : 'http';
+      const rawHost =
+        typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host'].split(',')[0].trim()
+          : typeof req.headers.host === 'string'
+            ? req.headers.host.trim()
+            : '';
+      if (rawHost && /^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(rawHost)) {
+        origin = `${proto}://${rawHost}`;
+      } else {
+        origin = 'http://localhost:3000';
+      }
+    }
+    return `${origin}/?loginId=${encodeURIComponent(loginId)}`;
+  }
+
+  // External Registration / Payment App Provisioning Endpoint (Server-to-Server Secret Auth)
+  app.post('/api/propfirm/provision', async (req: Request, res: Response) => {
+    const authCtx = authenticatePropFirmSecret(req, res);
+    if (!authCtx) return;
+
+    const {
+      isMaster,
+      partnerId: resolvedPartnerId,
+      partnerName: resolvedPartnerName,
+      loginPrefix: partnerDefaultPrefix,
+      defaultCompName,
+    } = authCtx;
 
     const body = req.body as {
       accountSize?: number;
@@ -812,6 +992,8 @@ async function startServer() {
       paymentReference?: string;
       externalOrderId?: string;
       customPassword?: string;
+      customLoginId?: string;
+      loginPrefix?: string;
       profitTargetPct?: number;
       phase2TargetPct?: number;
       maxDailyLossPct?: number;
@@ -824,22 +1006,82 @@ async function startServer() {
       return;
     }
 
+    const requestedPrefix =
+      typeof body?.loginPrefix === 'string' && body.loginPrefix.trim()
+        ? body.loginPrefix.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
+        : '';
+    if (body?.loginPrefix && requestedPrefix.length < 2) {
+      res.status(400).json({ error: 'loginPrefix must be 2 to 6 letters/digits (e.g. SF5 or UFX).' });
+      return;
+    }
+    const resolvedPrefix = requestedPrefix || partnerDefaultPrefix;
+
+    const hasCustomLoginId =
+      typeof body?.customLoginId === 'string' && body.customLoginId.trim().length > 0;
+    const normalizedCustomId = hasCustomLoginId
+      ? normalizeCustomLoginId(body.customLoginId)
+      : undefined;
+    if (hasCustomLoginId && !normalizedCustomId) {
+      res.status(400).json({
+        error: 'customLoginId must match format PREFIX-ID (e.g. SF5-9124178).',
+      });
+      return;
+    }
+
     try {
       const paymentRef = body.paymentReference || body.externalOrderId || null;
       if (paymentRef) {
         const existingRemote = await findIssuedAccountByPaymentRefFromFirestore(paymentRef);
         if (existingRemote) {
+          if (
+            !isMaster &&
+            existingRemote.partnerId &&
+            existingRemote.partnerId !== resolvedPartnerId
+          ) {
+            res.status(409).json({
+              error: 'paymentReference is already registered under a different partner.',
+            });
+            return;
+          }
           res.status(200).json({
             ok: true,
             alreadyProvisioned: true,
             loginId: existingRemote.loginId,
             password: null,
+            terminalUrl: buildTerminalUrl(req, existingRemote.loginId),
             accountSize: existingRemote.accountSize,
             competitionName: existingRemote.competitionName,
             partnerId: existingRemote.partnerId || resolvedPartnerId,
             partnerName: existingRemote.partnerName || resolvedPartnerName,
             phase: 'PHASE_1',
             rules: existingRemote.rules,
+          });
+          return;
+        }
+      }
+
+      if (normalizedCustomId) {
+        const remoteById = await refreshIssuedAccountFromFirestore(normalizedCustomId);
+        if (remoteById) {
+          const samePaymentRef = Boolean(paymentRef && remoteById.paymentReference === paymentRef);
+          if (samePaymentRef && (isMaster || remoteById.partnerId === resolvedPartnerId)) {
+            res.status(200).json({
+              ok: true,
+              alreadyProvisioned: true,
+              loginId: remoteById.loginId,
+              password: null,
+              terminalUrl: buildTerminalUrl(req, remoteById.loginId),
+              accountSize: remoteById.accountSize,
+              competitionName: remoteById.competitionName,
+              partnerId: remoteById.partnerId || resolvedPartnerId,
+              partnerName: remoteById.partnerName || resolvedPartnerName,
+              phase: 'PHASE_1',
+              rules: remoteById.rules,
+            });
+            return;
+          }
+          res.status(409).json({
+            error: `Login ID ${normalizedCustomId} is already assigned to another account.`,
           });
           return;
         }
@@ -853,6 +1095,7 @@ async function startServer() {
         partnerId: resolvedPartnerId,
         partnerName: resolvedPartnerName,
         loginPrefix: resolvedPrefix,
+        customLoginId: normalizedCustomId || undefined,
         paymentReference: paymentRef,
         customPassword: body.customPassword,
         rules: {
@@ -871,6 +1114,7 @@ async function startServer() {
         alreadyProvisioned: result.alreadyProvisioned,
         loginId: result.loginId,
         password: result.password,
+        terminalUrl: buildTerminalUrl(req, result.loginId),
         accountSize: result.account.accountSize,
         competitionName: result.account.competitionName,
         partnerId: result.account.partnerId || resolvedPartnerId,
@@ -879,10 +1123,148 @@ async function startServer() {
         rules: result.account.rules,
       });
     } catch (err) {
+      if (err instanceof PropAccountInputError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
       console.error('Provisioning persistence error:', err);
       res.status(503).json({
         error: 'Unable to persist competition account to database right now. Please retry.',
       });
+    }
+  });
+
+  // Partner Live Account Status & Trades Sync Endpoint (Server-to-Server Secret Auth)
+  app.get('/api/propfirm/account-status/:loginId', async (req: Request, res: Response) => {
+    const authCtx = authenticatePropFirmSecret(req, res);
+    if (!authCtx) return;
+
+    const rawLoginId = typeof req.params.loginId === 'string' ? req.params.loginId.trim() : '';
+    if (!/^[A-Za-z0-9-]{4,24}$/.test(rawLoginId)) {
+      res.status(400).json({ error: 'Invalid Login ID format.' });
+      return;
+    }
+    const loginId = rawLoginId.toUpperCase();
+
+    try {
+      const acct = await refreshIssuedAccountFromFirestore(loginId);
+      if (!acct) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+      if (!authCtx.isMaster && acct.partnerId && acct.partnerId !== authCtx.partnerId) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const quotes = await getLiveMarketQuotes();
+      const qMap = Object.fromEntries(
+        quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
+      );
+      const mutated = evaluateMarketTriggers(qMap);
+      flushAutoMirrorEvents();
+      if (mutated) {
+        try {
+          await flushLedgerWrites();
+        } catch (err) {
+          console.error('Failed to flush trigger state on account-status:', err);
+        }
+      }
+
+      const ledger = getOrCreateUserLedger(acct.accountId, acct.traderName, acct.traderEmail);
+      const quoteMap = Object.fromEntries(quotes.map((q) => [q.symbol, q]));
+
+      const trades = ledger.demoTrades
+        .filter((t) => t.status === 'open' || t.status === 'closed')
+        .map((t) => {
+          if (t.status === 'open') {
+            const q = quoteMap[t.symbol];
+            const currentPrice = q ? (t.side === 'BUY' ? q.bid : q.ask) : t.entryPrice;
+            const floatingPnlUsd = computeTradePnlUsd(
+              t.symbol,
+              t.side,
+              t.lotSize,
+              t.entryPrice,
+              currentPrice,
+            );
+            return {
+              id: t.id,
+              symbol: t.symbol,
+              side: t.side,
+              orderType: t.orderType || 'MARKET',
+              lotSize: t.lotSize,
+              entryPrice: t.entryPrice,
+              currentPrice,
+              exitPrice: null,
+              stopLoss: t.stopLoss,
+              takeProfit: t.takeProfit,
+              pnlUsd: floatingPnlUsd,
+              status: t.status,
+              closeReason: null,
+              createdAt: t.createdAt,
+              closedAt: null,
+            };
+          }
+          return {
+            id: t.id,
+            symbol: t.symbol,
+            side: t.side,
+            orderType: t.orderType || 'MARKET',
+            lotSize: t.lotSize,
+            entryPrice: t.entryPrice,
+            currentPrice: t.exitPrice ?? t.entryPrice,
+            exitPrice: t.exitPrice,
+            stopLoss: t.stopLoss,
+            takeProfit: t.takeProfit,
+            pnlUsd: t.pnlUsd,
+            status: t.status,
+            closeReason: t.closeReason || 'MANUAL',
+            createdAt: t.createdAt,
+            closedAt: t.closedAt,
+          };
+        });
+
+      const floatingTotal = trades
+        .filter((t) => t.status === 'open')
+        .reduce((sum, t) => sum + t.pnlUsd, 0);
+      const currentBalance = Number(ledger.demoBalanceUsd.toFixed(2));
+      const equity = Number((ledger.demoBalanceUsd + floatingTotal).toFixed(2));
+      const pf = getPropFirmStatus(ledger, equity);
+      const accountSize = pf.accountSize || acct.accountSize || 10000;
+      const profitPct = Number((((equity - accountSize) / accountSize) * 100).toFixed(2));
+      const dailyLossPct = Number(((pf.dailyLossUsedUsd / Math.max(1, accountSize)) * 100).toFixed(2));
+      const maxDrawdownPct = Number(
+        ((pf.overallDrawdownUsedUsd / Math.max(1, accountSize)) * 100).toFixed(2),
+      );
+      const challengeStatus: 'ACTIVE' | 'PASSED' | 'FAILED' =
+        acct.status === 'suspended' || pf.phase === 'BREACHED'
+          ? 'FAILED'
+          : pf.phase === 'FUNDED'
+            ? 'PASSED'
+            : 'ACTIVE';
+
+      res.json({
+        ok: true,
+        loginId: acct.loginId,
+        accountSize,
+        currentBalance,
+        equity,
+        profitPct,
+        dailyLossPct,
+        maxDrawdownPct,
+        tradingDays: pf.tradingDaysCount,
+        phase: pf.phase,
+        status: challengeStatus,
+        accountActive: acct.status === 'active',
+        partnerId: acct.partnerId || DEFAULT_PARTNER_ID,
+        partnerName: acct.partnerName || DEFAULT_PARTNER_NAME,
+        competitionName: acct.competitionName,
+        rules: acct.rules,
+        trades,
+      });
+    } catch (err) {
+      console.error('Account status sync error:', err);
+      res.status(500).json({ error: 'Unable to fetch live account status right now.' });
     }
   });
 
@@ -924,7 +1306,9 @@ async function startServer() {
       console.error('Failed to persist lastLoginAt:', err);
     }
     const token = signPropSessionToken(check.account.accountId, check.account.loginId);
+    setPropSessionCookie(res, token);
     res.json({
+      ok: true,
       token,
       account: {
         loginId: check.account.loginId,
@@ -936,6 +1320,124 @@ async function startServer() {
         rules: check.account.rules,
       },
     });
+  });
+
+  // Verify Persistent Trader Session & Load Fresh Account Snapshot from Firestore
+  app.get('/api/propfirm/me', async (req: Request, res: Response) => {
+    const header = req.headers.authorization || '';
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    const cookieToken = readCookie(req, PROP_SESSION_COOKIE);
+    const rawToken = match ? match[1].trim() : cookieToken ? cookieToken.trim() : '';
+
+    if (!rawToken || !rawToken.startsWith('ufx.')) {
+      res.status(401).json({ error: 'No active trader session.' });
+      return;
+    }
+
+    const verified = verifyPropSessionToken(rawToken);
+    if (!verified) {
+      clearPropSessionCookie(res);
+      res.status(401).json({ error: 'Session expired. Please log in again.' });
+      return;
+    }
+
+    try {
+      const issued = await refreshIssuedAccountFromFirestore(verified.loginId);
+      if (!issued || issued.status === 'suspended') {
+        clearPropSessionCookie(res);
+        res.status(403).json({ error: 'Account is unavailable or suspended.' });
+        return;
+      }
+
+      const quotes = await getLiveMarketQuotes();
+      const qMap = Object.fromEntries(
+        quotes.map((q) => [q.symbol, { bid: q.bid, ask: q.ask, price: q.price }]),
+      );
+      const mutated = evaluateMarketTriggers(qMap);
+      flushAutoMirrorEvents();
+      if (mutated) {
+        try {
+          await flushLedgerWrites();
+        } catch (err) {
+          console.error('Failed to flush trigger updates on /me:', err);
+        }
+      }
+
+      const ledger = getOrCreateUserLedger(issued.accountId, issued.traderName, issued.traderEmail);
+      const quoteMap = Object.fromEntries(quotes.map((q) => [q.symbol, q]));
+      const leverage = ledger.leverage || 100;
+      const openTrades = ledger.demoTrades
+        .filter((t) => t.status === 'open')
+        .map((t) => {
+          const q = quoteMap[t.symbol];
+          const currentPrice = q ? (t.side === 'BUY' ? q.bid : q.ask) : t.entryPrice;
+          return {
+            ...t,
+            currentPrice,
+            floatingPnlUsd: computeTradePnlUsd(t.symbol, t.side, t.lotSize, t.entryPrice, currentPrice),
+          };
+        });
+      const pendingOrders = ledger.demoTrades.filter((t) => t.status === 'pending');
+      const closedTrades = ledger.demoTrades.filter((t) => t.status === 'closed').slice(0, 30);
+      const floatingTotal = openTrades.reduce((sum, t) => sum + t.floatingPnlUsd, 0);
+      const equity = Number((ledger.demoBalanceUsd + floatingTotal).toFixed(2));
+      const usedMarginUsd = Number(
+        openTrades
+          .reduce((sum, t) => sum + computeRequiredMarginUsd(t.symbol, t.lotSize, t.entryPrice, leverage), 0)
+          .toFixed(2),
+      );
+      const freeMarginUsd = Number((equity - usedMarginUsd).toFixed(2));
+      const marginLevelPct = usedMarginUsd > 0 ? Number(((equity / usedMarginUsd) * 100).toFixed(1)) : null;
+      const propFirm = getPropFirmStatus(ledger, equity);
+
+      // Sliding renewal: keep active traders signed in continuously while verified in Firestore
+      const renewedToken = signPropSessionToken(issued.accountId, issued.loginId);
+      setPropSessionCookie(res, renewedToken);
+
+      res.json({
+        ok: true,
+        account: {
+          loginId: issued.loginId,
+          traderName: issued.traderName,
+          accountSize: issued.accountSize,
+          competitionName: issued.competitionName,
+          partnerId: issued.partnerId || DEFAULT_PARTNER_ID,
+          partnerName: issued.partnerName || DEFAULT_PARTNER_NAME,
+          rules: issued.rules,
+        },
+        summary: {
+          uid: ledger.uid,
+          displayName: ledger.displayName,
+          loginId: ledger.loginId || issued.loginId,
+          competitionName: ledger.competitionName || issued.competitionName,
+          partnerName: ledger.partnerName || issued.partnerName || DEFAULT_PARTNER_NAME,
+          isPropAccount: true,
+          walletBalanceNgn: ledger.walletBalanceNgn,
+          isVIP: ledger.isVIP,
+          vipPriceNgn: 0,
+          leverage,
+          demoBalanceUsd: ledger.demoBalanceUsd,
+          demoEquityUsd: equity,
+          usedMarginUsd,
+          freeMarginUsd,
+          marginLevelPct,
+          propFirm,
+          openTrades,
+          pendingOrders,
+          closedTrades,
+          transactions: [],
+          vtuOrders: [],
+        },
+      });
+    } catch (err) {
+      console.error('Session verification error:', err);
+      res.status(503).json({ error: 'Unable to verify account session right now.' });
+    }
+  });
+
+  app.post('/api/propfirm/logout', (_req: Request, res: Response) => {
+    clearPropSessionCookie(res);
+    res.json({ ok: true });
   });
 
   // Admin Console: List / Issue / Manage Competition Login Accounts

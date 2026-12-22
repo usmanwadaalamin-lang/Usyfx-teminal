@@ -3,11 +3,15 @@ import {
   Activity,
   CandlestickChart,
   ChevronDown,
+  ChevronUp,
   Eraser,
+  Eye,
+  EyeOff,
   Layers,
   Maximize2,
   Minimize2,
   Minus,
+  MoreHorizontal,
   Pause,
   Pencil,
   Play,
@@ -17,7 +21,9 @@ import {
   SlidersHorizontal,
   Trash2,
   Trophy,
+  Undo2,
   X,
+  Zap,
 } from 'lucide-react';
 import { DISCLAIMER_TEXT, Lang, UI_COPY } from '../lib/i18n';
 import {
@@ -70,15 +76,32 @@ interface Props {
   onOpenCompete: () => void;
 }
 
-const TIMEFRAMES = ['5m', '15m', '1H', '4H', '1D'];
+const TIMEFRAMES = ['1m', '5m', '15m', '1H', '4H', '1D'];
 
 const TF_SECONDS: Record<string, number> = {
+  '1m': 60,
   '5m': 300,
   '15m': 900,
   '1H': 3600,
   '4H': 14400,
   '1D': 86400,
 };
+
+const CHART_TYPE_CYCLE: ChartTypeMode[] = ['candles', 'hollow', 'bars', 'line', 'area'];
+
+function splitPipPrice(price: number | undefined, decimals: number): { head: string; big: string; pip: string } {
+  if (typeof price !== 'number' || !Number.isFinite(price)) {
+    return { head: '--', big: '', pip: '' };
+  }
+  const s = price.toFixed(decimals);
+  if (decimals >= 3) {
+    const pip = s.slice(-1);
+    const big = s.slice(-3, -1);
+    const head = s.slice(0, -3);
+    return { head, big, pip };
+  }
+  return { head: s, big: '', pip: '' };
+}
 
 function formatCountdown(tf: string): string {
   const sec = TF_SECONDS[tf] || 300;
@@ -105,6 +128,34 @@ function computePips(
   else if (symbol === 'XAU/USD' || symbol === 'USD/NGN') unit = 0.1;
   else if (symbol === 'BTC/USD') unit = 1;
   return Number((diff / unit).toFixed(1));
+}
+
+function renderPairBadge(symbol: string) {
+  const palette: Record<string, [string, string, string, string]> = {
+    'EUR/USD': ['#1D4ED8', '#B91C1C', 'EU', 'US'],
+    'GBP/USD': ['#1E3A8A', '#B91C1C', 'UK', 'US'],
+    'USD/JPY': ['#B91C1C', '#E2E8F0', 'US', 'JP'],
+    'XAU/USD': ['#D97706', '#B91C1C', 'Au', 'US'],
+    'BTC/USD': ['#F59E0B', '#B91C1C', '₿', 'US'],
+    'USD/NGN': ['#B91C1C', '#059669', 'US', 'NG'],
+  };
+  const [c1, c2, l1, l2] = palette[symbol] || ['#089981', '#2962FF', symbol.slice(0, 2), symbol.slice(-2)];
+  return (
+    <span className="relative inline-flex items-center w-6 h-4 shrink-0" aria-hidden="true">
+      <span
+        className="w-3.5 h-3.5 rounded-full text-[7px] font-extrabold text-white flex items-center justify-center border border-black"
+        style={{ backgroundColor: c1 }}
+      >
+        {l1}
+      </span>
+      <span
+        className="-ml-1.5 mt-1 w-3.5 h-3.5 rounded-full text-[7px] font-extrabold flex items-center justify-center border border-black"
+        style={{ backgroundColor: c2, color: c2 === '#E2E8F0' ? '#0F172A' : '#FFFFFF' }}
+      >
+        {l2}
+      </span>
+    </span>
+  );
 }
 
 export const TradingChartTab: React.FC<Props> = ({
@@ -139,7 +190,11 @@ export const TradingChartTab: React.FC<Props> = ({
   const [showAnalysisSheet, setShowAnalysisSheet] = useState(false);
   const [analysisInitialPanel, setAnalysisInitialPanel] = useState<HubPanel>('home');
   const [showBottomBar, setShowBottomBar] = useState(false);
-  const [showDrawingRail, setShowDrawingRail] = useState(false);
+  const [showOrderDock, setShowOrderDock] = useState(false);
+  const [legendCollapsed, setLegendCollapsed] = useState(false);
+  const [showTimeframeMenu, setShowTimeframeMenu] = useState(false);
+  const [priceBasis, setPriceBasis] = useState<'ask' | 'bid'>('ask');
+  const [showDrawingRail, setShowDrawingRail] = useState(true);
   const [activeTool, setActiveTool] = useState<DrawingToolType>('cursor');
   const [drawingColor, setDrawingColor] = useState<string>(DRAWING_COLORS[0]);
   const [drawings, setDrawings] = useState<ChartDrawing[]>(() => loadDrawings(selectedSymbol));
@@ -185,6 +240,11 @@ export const TradingChartTab: React.FC<Props> = ({
   const [stopLoss, setStopLoss] = useState('');
   const [takeProfit, setTakeProfit] = useState('');
   const [busy, setBusy] = useState(false);
+  const [executingSide, setExecutingSide] = useState<'BUY' | 'SELL' | null>(null);
+  const [bidFlash, setBidFlash] = useState<'up' | 'down' | null>(null);
+  const [askFlash, setAskFlash] = useState<'up' | 'down' | null>(null);
+  const prevBidRef = useRef<number | null>(null);
+  const prevAskRef = useRef<number | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -398,6 +458,35 @@ export const TradingChartTab: React.FC<Props> = ({
   }, [replayIndex, replayPlaying, candles.length, lang]);
 
   const activeQuote = quotes.find((q) => q.symbol === selectedSymbol) || quotes[0];
+
+  // Flash Sell/Buy quote buttons on real-time market ticks like MT5 / RF-Trader
+  useEffect(() => {
+    if (!activeQuote) return;
+    let t1: number | undefined;
+    let t2: number | undefined;
+    if (prevBidRef.current !== null && activeQuote.bid !== prevBidRef.current) {
+      setBidFlash(activeQuote.bid > prevBidRef.current ? 'up' : 'down');
+      t1 = window.setTimeout(() => setBidFlash(null), 350);
+    }
+    if (prevAskRef.current !== null && activeQuote.ask !== prevAskRef.current) {
+      setAskFlash(activeQuote.ask > prevAskRef.current ? 'up' : 'down');
+      t2 = window.setTimeout(() => setAskFlash(null), 350);
+    }
+    prevBidRef.current = activeQuote.bid;
+    prevAskRef.current = activeQuote.ask;
+    return () => {
+      if (t1) window.clearTimeout(t1);
+      if (t2) window.clearTimeout(t2);
+    };
+  }, [activeQuote?.bid, activeQuote?.ask, selectedSymbol]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    prevBidRef.current = null;
+    prevAskRef.current = null;
+    setBidFlash(null);
+    setAskFlash(null);
+  }, [selectedSymbol]);
+
   const openForPair = (account?.openTrades || []).filter((tr) => tr.symbol === selectedSymbol);
   const pendingForPair = (account?.pendingOrders || []).filter((tr) => tr.symbol === selectedSymbol);
   const pairPositionsCount = openForPair.length + pendingForPair.length;
@@ -417,14 +506,20 @@ export const TradingChartTab: React.FC<Props> = ({
   );
   const leverage = account?.leverage || 100;
   const propFirm = account?.propFirm;
-  const phaseLabel =
-    propFirm?.phase === 'FUNDED'
-      ? 'FUNDED'
-      : propFirm?.phase === 'PHASE_2'
-        ? 'P2'
-        : propFirm?.phase === 'BREACHED'
-          ? 'BREACHED'
-          : 'P1';
+  const isBreached = propFirm?.phase === 'BREACHED';
+  const isFunded = propFirm?.phase === 'FUNDED';
+  const isPhase2 = propFirm?.phase === 'PHASE_2';
+  const breachLimitPct =
+    propFirm?.breachReason === 'MAX_DAILY_LOSS'
+      ? (propFirm?.maxDailyLossPct ?? 5)
+      : (propFirm?.maxDrawdownPct ?? 10);
+  const phaseLabel = isFunded
+    ? 'FUNDED'
+    : isPhase2
+      ? 'P2'
+      : isBreached
+        ? 'CLOSED'
+        : 'P1';
 
   const compareQuote = compareSymbol ? quotes.find((q) => q.symbol === compareSymbol) || null : null;
   const displayedCandles = useMemo(
@@ -525,10 +620,6 @@ export const TradingChartTab: React.FC<Props> = ({
     side: 'BUY' | 'SELL',
     modeOverride?: 'MARKET' | 'LIMIT' | 'STOP',
   ) => {
-    if (!isSignedIn) {
-      onSignIn();
-      return;
-    }
     setShowBottomBar(true);
     const lot = Number(lotSize);
     if (!Number.isFinite(lot) || lot < 0.01 || lot > 5) {
@@ -553,7 +644,12 @@ export const TradingChartTab: React.FC<Props> = ({
       orderType = mode === 'LIMIT' ? (side === 'BUY' ? 'BUY_LIMIT' : 'SELL_LIMIT') : side === 'BUY' ? 'BUY_STOP' : 'SELL_STOP';
     }
 
+    const fillPreview =
+      activeQuote
+        ? (side === 'BUY' ? activeQuote.ask : activeQuote.bid).toFixed(activeQuote.decimals)
+        : '--';
     setBusy(true);
+    setExecutingSide(side);
     setFeedback(null);
     try {
       await onPlaceTrade({
@@ -570,12 +666,8 @@ export const TradingChartTab: React.FC<Props> = ({
         type: 'ok',
         text:
           orderType === 'MARKET'
-            ? lang === 'ha'
-              ? `An bude ${side} ${lot} lot (${selectedSymbol}) — duba layin shiga a jadawalin MT5.`
-              : `Executed ${side} ${lot} lot (${selectedSymbol}) — Entry line drawn on chart.`
-            : lang === 'ha'
-              ? `An ajiye odar ${orderType.replace('_', ' ')} @ ${parsedTarget} a jadawalin MT5.`
-              : `Placed ${orderType.replace('_', ' ')} @ ${parsedTarget}.`,
+            ? `FILLED ${side} ${lot.toFixed(2)} ${selectedSymbol} @ ${fillPreview} (Live)`
+            : `PENDING ${orderType.replace('_', ' ')} ${lot.toFixed(2)} @ ${parsedTarget}`,
       });
       setShowOrderSheet(false);
     } catch (err) {
@@ -585,73 +677,31 @@ export const TradingChartTab: React.FC<Props> = ({
       });
     } finally {
       setBusy(false);
+      setExecutingSide(null);
     }
   };
 
   const isPositive = (activeQuote?.changePct ?? 0) >= 0;
+  const sellParts = splitPipPrice(activeQuote?.bid, activeQuote?.decimals ?? 5);
+  const buyParts = splitPipPrice(activeQuote?.ask, activeQuote?.decimals ?? 5);
+  const balanceUsd = account?.demoBalanceUsd ?? 10000;
+  const equityUsd = account?.demoEquityUsd ?? 10000;
+  const marginLvl = account?.marginLevelPct;
+
+  const stepLot = (delta: number) => {
+    const cur = Number(lotSize) || 0.1;
+    const next = Math.min(5, Math.max(0.01, Number((cur + delta).toFixed(2))));
+    setLotSize(next.toFixed(2));
+  };
 
   return (
     <div
       className={
         isExpanded
-          ? 'fixed inset-0 z-50 h-[100dvh] w-full max-w-full min-w-0 flex flex-col bg-black overflow-hidden'
-          : 'flex-1 min-h-0 w-full max-w-full min-w-0 flex flex-col bg-black overflow-hidden'
+          ? 'fixed inset-0 z-50 h-[100dvh] w-full max-w-full min-w-0 flex flex-col bg-[#0A0D12] overflow-hidden'
+          : 'flex-1 min-h-0 w-full max-w-full min-w-0 flex flex-col bg-[#0A0D12] overflow-hidden'
       }
     >
-      {/* Compact Top Instrument + Demo Equity + Expand Bar */}
-      <div className="shrink-0 px-2.5 py-1 border-b border-zinc-900 bg-black flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            type="button"
-            onClick={() => setShowSymbolPicker(true)}
-            className="min-h-[32px] flex items-center gap-1 text-xs sm:text-sm font-bold text-white hover:text-[#089981] transition whitespace-nowrap shrink-0"
-          >
-            <span>{selectedSymbol}</span>
-            <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-          </button>
-
-          <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums truncate">
-            <span className={isPositive ? 'text-[#089981] font-semibold' : 'text-[#F23645] font-semibold'}>
-              {activeQuote ? activeQuote.price.toFixed(activeQuote.decimals) : '--'}
-            </span>
-            <span className={isPositive ? 'text-[#089981]' : 'text-[#F23645]'}>
-              {isPositive ? '+' : ''}
-              {activeQuote ? activeQuote.changePct.toFixed(2) : '0.00'}%
-            </span>
-            <span className="text-zinc-500 hidden sm:inline">· {countdown}</span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={onOpenCompete}
-            className="min-h-[32px] px-2 rounded-lg bg-zinc-900 border border-zinc-800 flex items-center gap-1.5 text-[11px] font-mono font-bold tabular-nums text-white hover:border-[#089981]/60 transition whitespace-nowrap"
-          >
-            <Trophy className="w-3 h-3 text-amber-400 shrink-0" />
-            <span
-              className={`px-1 py-0.5 rounded text-[9px] font-extrabold ${
-                propFirm?.phase === 'FUNDED'
-                  ? 'bg-amber-400/20 text-amber-300'
-                  : propFirm?.phase === 'BREACHED'
-                    ? 'bg-[#F23645]/20 text-[#F23645]'
-                    : 'bg-[#089981]/20 text-[#089981]'
-              }`}
-            >
-              {phaseLabel}
-            </span>
-            <span>
-              ${(account?.demoEquityUsd ?? 10000).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}
-            </span>
-            {totalFloating !== 0 && (
-              <span className={totalFloating >= 0 ? 'text-[#089981]' : 'text-[#F23645]'}>
-                {totalFloating >= 0 ? '+' : '-'}${Math.abs(totalFloating).toFixed(0)}
-              </span>
-            )}
-          </button>
-        </div>
-      </div>
-
       {/* Live Profit/Loss & Pending Orders Strip whenever user has positions */}
       {(openForPair.length > 0 || pendingForPair.length > 0) && (
         <div className="shrink-0 max-h-20 overflow-y-auto px-2.5 py-1 bg-[#070B10] border-b border-zinc-900 space-y-1">
@@ -791,6 +841,7 @@ export const TradingChartTab: React.FC<Props> = ({
           indicators={indicators}
           symbol={selectedSymbol}
           timeframe={timeframe}
+          priceBasis={priceBasis}
           openTrades={account?.openTrades || []}
           pendingOrders={account?.pendingOrders || []}
           drawnLevels={drawnLevels}
@@ -843,7 +894,7 @@ export const TradingChartTab: React.FC<Props> = ({
           />
         )}
 
-        {/* TradingView-Style Top-Left Live OHLC Legend + Quick Draw / fx Indicators Chips */}
+        {/* TradingView-Style Top-Left Live Legend (Pair Badge + Price + Killzones Eye Toggle + Collapse) */}
         {chartMode === 'native' && (() => {
           const dec = activeQuote?.decimals ?? 5;
           const lastBar = displayedCandles[displayedCandles.length - 1];
@@ -858,7 +909,6 @@ export const TradingChartTab: React.FC<Props> = ({
                   changePct: lastBar.open > 0 ? (((displayedPrice ?? lastBar.close) - lastBar.open) / lastBar.open) * 100 : 0,
                 }
               : null);
-          const upBar = ohlc ? ohlc.close >= ohlc.open : true;
 
           const activeIndChips: Array<{ key: keyof IndicatorConfig; label: string; color: string; val?: string | number | null }> = [];
           if (indicators.ema20) activeIndChips.push({ key: 'ema20', label: 'EMA 20', color: '#F59E0B', val: analysis.ema20 });
@@ -872,105 +922,146 @@ export const TradingChartTab: React.FC<Props> = ({
           if (indicators.rsi) activeIndChips.push({ key: 'rsi', label: 'RSI(14)', color: '#A855F7', val: analysis.rsi });
           if (indicators.macd) activeIndChips.push({ key: 'macd', label: 'MACD', color: '#2962FF', val: analysis.macd });
 
+          const kzVisible = Boolean(indicators.killzones || indicators.dayBreaks);
           return (
-            <div
-              className={`pointer-events-none absolute top-1.5 z-20 flex flex-col gap-1 max-w-[calc(100%-70px)] ${
-                showDrawingRail ? 'left-[42px]' : 'left-1.5'
-              }`}
-            >
-              {/* Quick Control Row: Draw Tools Toggle + fx Indicators */}
-              <div className="pointer-events-auto flex items-center gap-1 flex-wrap">
-                {!showDrawingRail && (
+            <div className="pointer-events-none absolute top-2 left-2 z-20 flex flex-col gap-0.5 max-w-[calc(100%-70px)]">
+              {/* Row 1: Pair Badge + Name + Quick Toggle Cluster */}
+              <div className="pointer-events-auto flex items-center gap-1.5 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setShowSymbolPicker(true)}
+                  className="flex items-center gap-1.5 min-w-0 text-left hover:opacity-90 transition"
+                >
+                  {renderPairBadge(selectedSymbol)}
+                  <span className="text-[14px] font-semibold tracking-tight text-white truncate max-w-[170px] sm:max-w-none">
+                    {activeQuote?.name || selectedSymbol}
+                  </span>
+                </button>
+                <div className="inline-flex items-center rounded-full overflow-hidden border border-white/10 bg-[#131722]/90 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setShowDrawingRail(true)}
-                    title="Open Drawing Tools"
-                    className={`h-6 px-2 rounded-md border backdrop-blur-sm flex items-center gap-1 text-[10px] font-bold transition shadow ${
-                      activeTool !== 'cursor' || drawings.length > 0
-                        ? 'bg-[#2962FF]/25 border-[#2962FF]/70 text-blue-200'
-                        : 'bg-[#131722]/85 border-zinc-700/80 text-zinc-200 hover:border-zinc-500'
+                    onClick={() => {
+                      const idx = CHART_TYPE_CYCLE.indexOf(chartType);
+                      setChartType(CHART_TYPE_CYCLE[(idx + 1) % CHART_TYPE_CYCLE.length]);
+                      setChartMode('native');
+                    }}
+                    title={`Chart Type: ${chartType}`}
+                    className="h-5 px-1.5 flex items-center justify-center hover:bg-white/10 transition"
+                  >
+                    <span
+                      className={`w-2.5 h-2.5 rounded-full ${
+                        activeQuote?.source?.includes('live') ? 'bg-[#00B578]' : 'bg-amber-400'
+                      }`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPriceBasis((b) => (b === 'ask' ? 'bid' : 'ask'))}
+                    title={`Switch Ask/Bid (current: ${priceBasis.toUpperCase()})`}
+                    className={`h-5 px-1.5 flex items-center justify-center text-[10px] font-bold hover:bg-white/10 transition ${
+                      priceBasis === 'ask' ? 'text-[#38BDF8] bg-[#38BDF8]/10' : 'text-[#F23645] bg-[#F23645]/10'
                     }`}
                   >
-                    <Pencil className="w-3 h-3" />
-                    <span>Draw{drawings.length > 0 ? ` (${drawings.length})` : ''}</span>
+                    {priceBasis === 'ask' ? 'A' : 'B'}
                   </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAnalysisInitialPanel('indicators');
-                    setShowAnalysisSheet(true);
-                  }}
-                  title="Indicators (EMA, SMA, BB, VWAP, RSI, MACD, Volume)"
-                  className={`h-6 px-2 rounded-md border backdrop-blur-sm flex items-center gap-1 text-[10px] font-bold transition shadow ${
-                    activeIndChips.length > 0
-                      ? 'bg-[#2962FF]/25 border-[#2962FF]/70 text-blue-200'
-                      : 'bg-[#131722]/85 border-zinc-700/80 text-zinc-200 hover:border-zinc-500'
-                  }`}
-                >
-                  <span className="italic font-serif text-[11px] leading-none">fx</span>
-                  <span>Indicators{activeIndChips.length > 0 ? ` (${activeIndChips.length})` : ''}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAnalysisInitialPanel('home');
-                    setShowAnalysisSheet(true);
-                  }}
-                  title="Chart Hub & Object Tree"
-                  className="h-6 px-1.5 rounded-md border border-zinc-700/80 bg-[#131722]/85 backdrop-blur-sm flex items-center text-[10px] font-bold text-amber-300 hover:border-zinc-500 transition shadow"
-                >
-                  <Activity className="w-3 h-3" />
-                </button>
+                </div>
               </div>
 
-              {/* Compact TradingView OHLC Bar */}
+              {/* Row 2: Live Price & Change */}
               {ohlc && (
-                <div className="flex items-center gap-1.5 flex-wrap text-[9.5px] font-mono tabular-nums text-zinc-400 bg-[#0A0D12]/65 px-1.5 py-0.5 rounded w-fit">
-                  <span className="text-zinc-200 font-bold">
-                    {selectedSymbol} · {timeframe}
+                <div className="flex items-center gap-1.5 text-[12px] font-mono tabular-nums leading-tight px-0.5">
+                  <span className={isPositive ? 'text-[#00B578] font-medium' : 'text-[#F23645] font-medium'}>
+                    {(activeQuote?.price ?? ohlc.close).toFixed(dec)}
                   </span>
-                  <span>
-                    O<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.open.toFixed(dec)}</span>
-                  </span>
-                  <span>
-                    H<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.high.toFixed(dec)}</span>
-                  </span>
-                  <span>
-                    L<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.low.toFixed(dec)}</span>
-                  </span>
-                  <span>
-                    C<span className={upBar ? 'text-[#089981] ml-0.5' : 'text-[#F23645] ml-0.5'}>{ohlc.close.toFixed(dec)}</span>
+                  <span className={isPositive ? 'text-[#00B578]/90 text-[11px]' : 'text-[#F23645]/90 text-[11px]'}>
+                    {isPositive ? '+' : ''}
+                    {(activeQuote?.changeAbs ?? 0).toFixed(dec)} ({isPositive ? '+' : ''}
+                    {(activeQuote?.changePct ?? 0).toFixed(2)}%)
                   </span>
                 </div>
               )}
 
-              {/* Active Indicator Legend Chips (tap × to remove) */}
-              {activeIndChips.length > 0 && (
-                <div className="pointer-events-auto flex items-center gap-1 flex-wrap">
-                  {activeIndChips.map((chip) => (
+              {/* Row 3: Killzone Legend + Eye Toggle + Active Indicators */}
+              {!legendCollapsed && (
+                <div className="pointer-events-auto flex flex-col gap-0.5 pt-0.5">
+                  <div className="flex items-center gap-1.5 text-[11px] font-mono text-zinc-400">
+                    <span className="truncate max-w-[165px]">
+                      KZ 3 ASIA 00-05 · LON · NY
+                    </span>
                     <button
-                      key={chip.key}
                       type="button"
-                      onClick={() => setIndicators((prev) => ({ ...prev, [chip.key]: false }))}
-                      className="inline-flex items-center gap-1 rounded bg-[#131722]/85 border border-zinc-800 px-1.5 py-0.5 text-[9.5px] font-mono text-zinc-200 hover:border-[#F23645]/60 transition"
-                      title={`Remove ${chip.label}`}
+                      onClick={() =>
+                        setIndicators((prev) => ({
+                          ...prev,
+                          killzones: !kzVisible,
+                          dayBreaks: !kzVisible,
+                        }))
+                      }
+                      title={kzVisible ? 'Hide Killzones & Day Separators' : 'Show Killzones & Day Separators'}
+                      aria-label={kzVisible ? 'Hide Killzones' : 'Show Killzones'}
+                      className="w-6 h-5 rounded bg-black/50 border border-white/10 flex items-center justify-center text-zinc-300 hover:text-white hover:border-white/25 transition shrink-0"
                     >
-                      <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: chip.color }} />
-                      <span>{chip.label}</span>
-                      {chip.val !== undefined && chip.val !== null && (
-                        <span style={{ color: chip.color }}>{chip.val}</span>
-                      )}
-                      <X className="w-2.5 h-2.5 text-zinc-500" />
+                      {kzVisible ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3 text-zinc-500" />}
                     </button>
-                  ))}
+                  </div>
+
+                  {activeIndChips.length > 0 && (
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {activeIndChips.map((chip) => (
+                        <button
+                          key={chip.key}
+                          type="button"
+                          onClick={() => setIndicators((prev) => ({ ...prev, [chip.key]: false }))}
+                          className="inline-flex items-center gap-1 rounded bg-[#131722]/80 border border-zinc-800 px-1.5 py-0.5 text-[9.5px] font-mono text-zinc-200 hover:border-[#F23645]/60 transition"
+                          title={`Remove ${chip.label}`}
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: chip.color }} />
+                          <span>{chip.label}</span>
+                          {chip.val !== undefined && chip.val !== null && (
+                            <span style={{ color: chip.color }}>{chip.val}</span>
+                          )}
+                          <X className="w-2.5 h-2.5 text-zinc-500" />
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
+
+              {/* Compact Legend Collapse Chevron */}
+              <div className="pointer-events-auto flex items-center gap-1.5 mt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setLegendCollapsed((v) => !v)}
+                  title={legendCollapsed ? 'Expand legend' : 'Collapse legend'}
+                  aria-label={legendCollapsed ? 'Expand legend' : 'Collapse legend'}
+                  className="w-7 h-5 rounded border border-zinc-700/80 bg-[#131722]/85 flex items-center justify-center text-zinc-300 hover:text-white transition"
+                >
+                  {legendCollapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
+                </button>
+                <span className="text-[10px] font-mono tabular-nums text-zinc-500">
+                  {countdown}
+                </span>
+              </div>
             </div>
           );
         })()}
+
+        {/* TradingView-style Purple Lightning Quick Structure / Analysis Button */}
+        {chartMode === 'native' && (
+          <button
+            type="button"
+            onClick={() => {
+              setAnalysisInitialPanel('technicals');
+              setShowAnalysisSheet(true);
+            }}
+            title="Market Structure & Quick Technicals"
+            aria-label="Market Structure & Quick Technicals"
+            className="absolute bottom-8 right-[64px] z-20 w-7 h-7 rounded-full bg-[#161922]/90 border border-purple-400/70 text-purple-300 hover:bg-purple-500/20 flex items-center justify-center shadow-lg transition active:scale-95"
+          >
+            <Zap className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         {chartMode === 'tradingview' && (openForPair.length > 0 || pendingForPair.length > 0) && (
           <button
@@ -1277,65 +1368,363 @@ export const TradingChartTab: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Always-Visible Bottom Thumb-Zone SELL / Lot / BUY Execution Bar */}
-      <div className="shrink-0 w-full max-w-full min-w-0 px-2 py-1.5 border-t border-zinc-900 bg-[#07090D]">
+      {/* Collapsible Execution Dock & Status Banners (zero height when analyzing full-screen) */}
+      {(showOrderDock || feedback || isBreached || isFunded || isPhase2) && (
+      <div className="shrink-0 w-full max-w-full min-w-0 px-2 pt-1.5 pb-1 border-t border-zinc-800/90 bg-[#0D1116]">
         {feedback && (
           <p
             onClick={() => setFeedback(null)}
             className={`mb-1 text-[11px] text-center leading-snug cursor-pointer ${
-              feedback.type === 'ok' ? 'text-[#089981]' : 'text-amber-300'
+              feedback.type === 'ok' ? 'text-[#00B578]' : 'text-amber-300'
             }`}
           >
             {feedback.text}
           </p>
         )}
 
-        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 max-w-xl mx-auto">
+        {isBreached && (
           <button
             type="button"
-            disabled={busy}
-            onClick={() => void handleOrder('SELL', 'MARKET')}
-            className="h-10 rounded-lg bg-[#F23645] text-white font-bold text-xs flex items-center justify-between px-2.5 hover:opacity-95 active:scale-[0.98] transition disabled:opacity-50 whitespace-nowrap shadow-sm"
+            onClick={onOpenCompete}
+            className="mb-1.5 w-full max-w-xl mx-auto rounded-md border border-[#F23645]/50 bg-[#F23645]/15 px-2.5 py-1.5 text-[11px] font-semibold text-red-100 flex items-center justify-between gap-2 text-left"
           >
-            <span>{t.sell}</span>
-            <span className="font-mono tabular-nums">
-              {activeQuote ? activeQuote.bid.toFixed(activeQuote.decimals) : '--'}
+            <span className="truncate">
+              {lang === 'ha'
+                ? `Asusun Ya Rufe (${breachLimitPct}% ${propFirm?.breachReason === 'MAX_DAILY_LOSS' ? 'Daily Loss' : 'Drawdown'}) — An Kulle Ciniki`
+                : `Account Closed (${breachLimitPct}% ${propFirm?.breachReason === 'MAX_DAILY_LOSS' ? 'Daily Loss' : 'Drawdown'}) — Locked`}
+            </span>
+            <span className="shrink-0 text-[10px] underline text-red-200">
+              {lang === 'ha' ? 'Duba' : 'Details'}
             </span>
           </button>
+        )}
 
+        {isFunded && (
+          <button
+            type="button"
+            onClick={onOpenCompete}
+            className="mb-1.5 w-full max-w-xl mx-auto rounded-md border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 flex items-center justify-between gap-2 text-left"
+          >
+            <span className="truncate">
+              {lang === 'ha'
+                ? 'Taya Murna! Ka Ci Jarabawar — Funded Trader'
+                : 'Challenge Passed — Funded Trader Active'}
+            </span>
+            <span className="shrink-0 text-[10px] underline text-emerald-200">
+              {lang === 'ha' ? 'Duba' : 'View'}
+            </span>
+          </button>
+        )}
+
+        {isPhase2 && (
+          <button
+            type="button"
+            onClick={onOpenCompete}
+            className="mb-1.5 w-full max-w-xl mx-auto rounded-md border border-sky-400/40 bg-sky-500/12 px-2.5 py-1 text-[11px] font-semibold text-sky-100 flex items-center justify-between gap-2 text-left"
+          >
+            <span className="truncate">
+              {lang === 'ha'
+                ? `Ka Ci Phase 1 · Phase 2 Target +${propFirm?.phase2TargetPct ?? 5}%`
+                : `Phase 1 Passed · Phase 2 Target +${propFirm?.phase2TargetPct ?? 5}%`}
+            </span>
+            <span className="shrink-0 text-[10px] underline text-sky-200">
+              {lang === 'ha' ? 'Duba' : 'View'}
+            </span>
+          </button>
+        )}
+
+        {showOrderDock && (
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5 mb-1.5 max-w-xl mx-auto">
+            {/* SELL Live Bid Button */}
+            <button
+              type="button"
+              disabled={busy || isBreached}
+              onClick={() => void handleOrder('SELL', 'MARKET')}
+              className={`h-11 rounded-md text-white flex flex-col items-center justify-center leading-none transition duration-150 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm px-2 ring-1 ${
+                bidFlash === 'up'
+                  ? 'bg-[#00a86b] ring-emerald-300/70'
+                  : bidFlash === 'down'
+                    ? 'bg-[#c93b18] ring-orange-200/80'
+                    : 'bg-[#E8532A] hover:bg-[#f06038] ring-transparent'
+              } active:scale-[0.98]`}
+            >
+              <span className="text-[11px] font-bold tracking-wide mb-0.5">
+                {executingSide === 'SELL' ? 'Filling…' : t.sell}
+              </span>
+              <span className="font-mono tabular-nums text-[12px] font-semibold">
+                {sellParts.head}
+                <strong className="text-[15px] font-extrabold">{sellParts.big}</strong>
+                {sellParts.pip && <sup className="text-[10px] font-bold ml-px">{sellParts.pip}</sup>}
+              </span>
+            </button>
+
+            {/* Lot Size Stepper + Live Spread */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => stepLot(-0.01)}
+                aria-label="Decrease lot size"
+                className="w-8 h-9 rounded-md bg-[#1C2128] border border-zinc-700/80 text-zinc-200 hover:bg-zinc-700 flex items-center justify-center active:scale-95 transition"
+              >
+                <Minus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!targetPrice && activeQuote) {
+                    setTargetPrice(activeQuote.price.toFixed(activeQuote.decimals));
+                  }
+                  setShowOrderSheet(true);
+                }}
+                className="min-w-[58px] h-9 px-1 flex flex-col items-center justify-center leading-tight rounded hover:bg-zinc-800/70 transition"
+                title="Edit Lot / SL / TP"
+              >
+                <span className="text-[11px] font-mono font-bold text-white">{lotSize} lot</span>
+                <span className="text-[10px] font-mono px-1.5 rounded bg-zinc-800 text-zinc-300 mt-0.5">
+                  {activeQuote ? activeQuote.spreadPips.toFixed(1) : '--'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => stepLot(0.01)}
+                aria-label="Increase lot size"
+                className="w-8 h-9 rounded-md bg-[#1C2128] border border-zinc-700/80 text-zinc-200 hover:bg-zinc-700 flex items-center justify-center active:scale-95 transition"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* BUY Live Ask Button */}
+            <button
+              type="button"
+              disabled={busy || isBreached}
+              onClick={() => void handleOrder('BUY', 'MARKET')}
+              className={`h-11 rounded-md text-white flex flex-col items-center justify-center leading-none transition duration-150 disabled:opacity-50 disabled:cursor-not-allowed shadow-sm px-2 ring-1 ${
+                askFlash === 'up'
+                  ? 'bg-[#05d18c] ring-emerald-200/80'
+                  : askFlash === 'down'
+                    ? 'bg-[#c93b18] ring-orange-200/70'
+                    : 'bg-[#00B578] hover:bg-[#05c484] ring-transparent'
+              } active:scale-[0.98]`}
+            >
+              <span className="text-[11px] font-bold tracking-wide mb-0.5">
+                {executingSide === 'BUY' ? 'Filling…' : t.buy}
+              </span>
+              <span className="font-mono tabular-nums text-[12px] font-semibold">
+                {buyParts.head}
+                <strong className="text-[15px] font-extrabold">{buyParts.big}</strong>
+                {buyParts.pip && <sup className="text-[10px] font-bold ml-px">{buyParts.pip}</sup>}
+              </span>
+            </button>
+          </div>
+        )}
+
+        {/* Collapsible Buy / Sell Order Dock (only shown when user taps Trade) */}
+        {showOrderDock && (
+          <div className="grid grid-cols-2 gap-1.5 max-w-sm mx-auto">
+            <button
+              type="button"
+              onClick={() => {
+                if (!targetPrice && activeQuote) {
+                  setTargetPrice(activeQuote.price.toFixed(activeQuote.decimals));
+                }
+                setShowOrderSheet(true);
+              }}
+              className="h-7 rounded border border-zinc-600/80 bg-[#171B21] text-[11px] font-semibold text-zinc-100 hover:bg-zinc-800 flex items-center justify-center gap-1 transition"
+            >
+              <span>Prepare</span>
+              <ChevronDown className="w-3 h-3 text-zinc-400" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOrderDock(false)}
+              className="h-7 rounded border border-zinc-600 bg-[#252B33] text-[11px] font-semibold text-white hover:bg-zinc-700 flex items-center justify-center gap-1 transition"
+            >
+              <span>Hide Trade</span>
+              <ChevronDown className="w-3 h-3 text-zinc-300" />
+            </button>
+          </div>
+        )}
+      </div>
+      )}
+
+      {/* Live Account Stats Footer — visible when Trade dock is expanded or trades are active */}
+      {(showOrderDock || openForPair.length > 0) && (
+        <button
+          type="button"
+          onClick={onOpenCompete}
+          className="shrink-0 w-full px-2 py-1 bg-[#080B0E] border-t border-zinc-800/90 grid grid-cols-4 gap-1 text-center hover:bg-zinc-900/60 transition"
+          title="Open Account & Positions"
+        >
+          <div className="flex flex-col leading-tight">
+            <span className="text-[9px] text-zinc-400">Balance</span>
+            <span className="text-[11px] font-mono font-bold tabular-nums text-white truncate">
+              ${balanceUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </span>
+          </div>
+          <div className="flex flex-col leading-tight">
+            <span className="text-[9px] text-zinc-400">Equity</span>
+            <span className="text-[11px] font-mono font-bold tabular-nums text-white truncate">
+              ${equityUsd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </span>
+          </div>
+          <div className="flex flex-col leading-tight">
+            <span className="text-[9px] text-zinc-400">UPL</span>
+            <span
+              className={`text-[11px] font-mono font-bold tabular-nums truncate ${
+                totalFloating > 0 ? 'text-[#00B578]' : totalFloating < 0 ? 'text-[#E8532A]' : 'text-zinc-200'
+              }`}
+            >
+              {totalFloating >= 0 ? '$' : '-$'}{Math.abs(totalFloating).toFixed(2)}
+            </span>
+          </div>
+          <div className="flex flex-col leading-tight">
+            <span className="text-[9px] text-zinc-400">Margin Level</span>
+            <span className="text-[11px] font-mono font-bold tabular-nums text-zinc-100 truncate">
+              {typeof marginLvl === 'number' && Number.isFinite(marginLvl) ? `${marginLvl.toFixed(1)}%` : '—'}
+            </span>
+          </div>
+        </button>
+      )}
+
+      {/* TradingView-Style Single-Row Bottom Action Bar (Symbol | TF | Trade | Pencil | Indicators | More | Undo) */}
+      <div className="relative shrink-0 h-10 px-2.5 bg-[#0A0D12] border-t border-zinc-800/80 flex items-center justify-between gap-2">
+        {/* Upward Timeframe Popover */}
+        {showTimeframeMenu && (
+          <div className="absolute bottom-10 left-0 right-0 z-40 px-2.5 py-2 bg-[#131722] border-t border-b border-zinc-700 flex items-center justify-between gap-1.5 shadow-2xl">
+            <div className="flex items-center gap-1 flex-wrap">
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf}
+                  type="button"
+                  onClick={() => {
+                    onSelectTimeframe(tf);
+                    setShowTimeframeMenu(false);
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-mono font-semibold transition ${
+                    timeframe === tf
+                      ? 'bg-[#2962FF] text-white'
+                      : 'bg-zinc-900 text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {tf}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setChartMode((m) => (m === 'tradingview' ? 'native' : 'tradingview'));
+                  setShowTimeframeMenu(false);
+                }}
+                className="h-7 px-2 rounded-md bg-zinc-900 border border-zinc-700 text-[10px] font-bold text-zinc-200"
+              >
+                {chartMode === 'tradingview' ? 'MT5' : 'TV'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsExpanded((v) => !v);
+                  setShowTimeframeMenu(false);
+                }}
+                aria-label="Fullscreen chart"
+                className="h-7 w-7 rounded-md bg-zinc-900 border border-zinc-700 flex items-center justify-center text-zinc-300"
+              >
+                {isExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setShowSymbolPicker(true)}
+            className="h-8 text-[14px] font-bold tracking-tight text-white hover:text-[#38BDF8] transition whitespace-nowrap"
+          >
+            {selectedSymbol.replace('/', '')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowTimeframeMenu((v) => !v)}
+            className={`h-8 px-1.5 rounded text-[13px] font-mono font-semibold transition whitespace-nowrap ${
+              showTimeframeMenu ? 'bg-zinc-800 text-white' : 'text-zinc-200 hover:text-white'
+            }`}
+          >
+            {timeframe}
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowOrderDock((v) => !v)}
+            className={`h-7 px-2.5 rounded-md text-[11px] font-bold transition whitespace-nowrap ${
+              showOrderDock
+                ? 'bg-[#089981] text-white'
+                : 'bg-zinc-800/90 text-zinc-100 hover:bg-zinc-700'
+            }`}
+          >
+            {lang === 'ha' ? 'Trade' : 'Trade'}
+          </button>
           <button
             type="button"
             onClick={() => {
-              if (!targetPrice && activeQuote) {
-                setTargetPrice(activeQuote.price.toFixed(activeQuote.decimals));
-              }
-              setShowOrderSheet((v) => !v);
+              setShowDrawingRail((v) => {
+                if (v) setActiveTool('cursor');
+                return !v;
+              });
             }}
-            title={`${t.lotSize} / SL / TP / Limit`}
-            className="h-10 px-2.5 rounded-lg bg-zinc-900 border border-zinc-700 text-[11px] font-mono font-semibold text-white flex items-center gap-1 hover:border-zinc-500 transition whitespace-nowrap shrink-0"
+            title="Drawing tools"
+            aria-label="Toggle drawing tools"
+            className={`w-8 h-8 rounded-md flex items-center justify-center transition ${
+              showDrawingRail ? 'text-[#38BDF8] bg-white/5' : 'text-zinc-300 hover:text-white hover:bg-white/5'
+            }`}
           >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-400" />
-            <span>{lotSize}</span>
+            <Pencil className="w-4 h-4" />
           </button>
-
           <button
             type="button"
-            disabled={busy}
-            onClick={() => void handleOrder('BUY', 'MARKET')}
-            className="h-10 rounded-lg bg-[#089981] text-white font-bold text-xs flex items-center justify-between px-2.5 hover:opacity-95 active:scale-[0.98] transition disabled:opacity-50 whitespace-nowrap shadow-sm"
+            onClick={() => {
+              setAnalysisInitialPanel('indicators');
+              setShowAnalysisSheet(true);
+            }}
+            title="Indicators & Killzones"
+            aria-label="Open indicators"
+            className="w-8 h-8 rounded-md flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/5 transition"
           >
-            <span>{t.buy}</span>
-            <span className="font-mono tabular-nums">
-              {activeQuote ? activeQuote.ask.toFixed(activeQuote.decimals) : '--'}
-            </span>
+            <Activity className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setAnalysisInitialPanel('home');
+              setShowAnalysisSheet(true);
+            }}
+            title="More tools & settings"
+            aria-label="More chart tools"
+            className="w-8 h-8 rounded-md flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/5 transition"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            disabled={drawings.length === 0}
+            onClick={handleUndoDrawing}
+            title="Undo last drawing"
+            aria-label="Undo last drawing"
+            className="w-8 h-8 rounded-md flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/5 disabled:opacity-30 transition"
+          >
+            <Undo2 className="w-4 h-4" />
           </button>
         </div>
       </div>
 
       {/* Slim Legal Disclaimer Line */}
-      <div className="shrink-0 w-full max-w-full min-w-0 overflow-hidden px-2.5 py-0.5 bg-black border-t border-zinc-900/80 flex items-center justify-between gap-2 text-[10px] text-zinc-500">
+      <div className="shrink-0 w-full max-w-full min-w-0 overflow-hidden px-2.5 py-0.5 bg-black border-t border-zinc-900/80 flex items-center justify-between gap-2 text-[9px] text-zinc-500">
         <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
-          {t.spread}: {activeQuote?.spreadPips ?? 0.2} · {countdown}
+          {phaseLabel} · {activeQuote?.source === 'tradingview-live' ? 'TV Live' : activeQuote?.source === 'binance-live' ? 'Binance Live' : 'Feed'}
         </span>
         <span className="truncate text-right min-w-0">{DISCLAIMER_TEXT[lang]}</span>
       </div>
@@ -1532,17 +1921,17 @@ export const TradingChartTab: React.FC<Props> = ({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || isBreached}
                   onClick={() => void handleOrder('SELL')}
-                  className="min-h-[42px] rounded-xl bg-[#F23645] text-xs font-bold text-white hover:opacity-95 disabled:opacity-50"
+                  className="min-h-[42px] rounded-xl bg-[#F23645] text-xs font-bold text-white hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   SELL {execMode}
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || isBreached}
                   onClick={() => void handleOrder('BUY')}
-                  className="min-h-[42px] rounded-xl bg-[#089981] text-xs font-bold text-white hover:opacity-95 disabled:opacity-50"
+                  className="min-h-[42px] rounded-xl bg-[#089981] text-xs font-bold text-white hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   BUY {execMode}
                 </button>

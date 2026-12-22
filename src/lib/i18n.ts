@@ -8,7 +8,7 @@ export const DISCLAIMER_TEXT: Record<Lang, string> = {
 };
 
 const EN_COPY = {
-  brand: 'Usy FX Academy',
+  brand: 'Savannah',
   signInGoogle: 'Sign in with Google',
   signOut: 'Sign Out',
   installApp: 'Install App',
@@ -22,7 +22,7 @@ const EN_COPY = {
   },
   trade: {
     marketsTitle: 'Market Watchlist',
-    chartModeNative: 'Usy FX',
+    chartModeNative: 'Savannah',
     chartModeTV: 'TradingView',
     buy: 'BUY',
     sell: 'SELL',
@@ -45,7 +45,7 @@ const EN_COPY = {
     aiInsightBtn: 'AI Insight',
   },
   academy: {
-    title: 'Usy FX Curriculum',
+    title: 'Savannah Curriculum',
     subtitle: 'Structured Forex lessons and educational market setups',
     coursesTab: 'Courses',
     signalsTab: 'Setups & Signals',
@@ -53,10 +53,10 @@ const EN_COPY = {
     vipLocked: 'VIP Lesson',
     unlockVip: 'Unlock VIP (₦25,000)',
     watchLesson: 'Watch Lesson',
-    hubsSubtitle: 'Visit physical Usy FX Academy training hubs across Nigeria',
+    hubsSubtitle: 'Visit physical Savannah training hubs across Nigeria',
   },
   mentor: {
-    title: 'Usy FX Academy AI',
+    title: 'Savannah AI',
     subtitle: 'Ask anything about Forex, Price Action, and Risk Management.',
     placeholder: 'Ask a question about Forex...',
     send: 'Send',
@@ -64,7 +64,7 @@ const EN_COPY = {
     voiceStop: 'Stop',
     thinking: 'Analyzing...',
     welcome:
-      'Welcome to Usy FX Academy AI! Ask me about candlestick patterns, support & resistance, risk management, or live chart context.',
+      'Welcome to Savannah AI! Ask me about candlestick patterns, support & resistance, risk management, or live chart context.',
     prompts: [
       'Explain Support and Resistance clearly',
       'How do I calculate 1% risk on a $100 account?',
@@ -108,7 +108,7 @@ const EN_COPY = {
   menu: {
     academyItem: 'Forex Academy, Signals & Hubs Map',
     academyDesc: 'Watch video courses, review setups, and locate Nigerian hubs',
-    mentorItem: 'Usy FX Academy AI Mentor',
+    mentorItem: 'Savannah AI Mentor',
     mentorDesc: 'Chat or speak with your AI trading coach',
     walletItem: 'Wallet, VIP (Paystack) & VTU',
     walletDesc: 'Top up Naira, unlock VIP, buy airtime/data, or open Admin',

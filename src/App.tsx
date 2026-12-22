@@ -81,8 +81,22 @@ export default function App() {
   const [standings, setStandings] = useState<CompetitionStanding[]>([]);
   const [leaderboardPartners, setLeaderboardPartners] = useState<PartnerFilterOption[]>([]);
   const [leaderboardPartnerId, setLeaderboardPartnerId] = useState<string>('all');
-  // Purchased Competition Account session (held strictly in JS memory per security rules)
+  // Verified Prop Firm Trader Session (persisted via secure HttpOnly cookie; JS token held in memory only)
   const [propSession, setPropSession] = useState<PropSessionState | null>(null);
+  const [propSessionChecked, setPropSessionChecked] = useState(false);
+  const propSessionRef = useRef<PropSessionState | null>(null);
+  useEffect(() => {
+    propSessionRef.current = propSession;
+  }, [propSession]);
+  const [prefillLoginId, setPrefillLoginId] = useState<string>(() => {
+    try {
+      const raw = new URLSearchParams(window.location.search).get('loginId') || '';
+      const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+      return cleaned.length >= 4 ? cleaned : '';
+    } catch {
+      return '';
+    }
+  });
   const [showPropLoginModal, setShowPropLoginModal] = useState(false);
 
   // Firestore Collections
@@ -103,12 +117,18 @@ export default function App() {
 
   const getIdToken = useCallback(async (): Promise<string | null> => {
     if (propSession?.token) return propSession.token;
-    if (!auth.currentUser) return null;
-    return auth.currentUser.getIdToken();
+    if (auth.currentUser) return auth.currentUser.getIdToken();
+    return null;
   }, [propSession]);
 
   const fetchAccountAndLeaderboard = useCallback(async (retry = true, tokenOverride?: string) => {
-    if (!tokenOverride && !propSession?.token && !auth.currentUser) {
+    const activeToken =
+      tokenOverride ||
+      propSessionRef.current?.token ||
+      (auth.currentUser ? await auth.currentUser.getIdToken() : null) ||
+      null;
+    const hasCookieSession = Boolean(propSessionRef.current);
+    if (!activeToken && !hasCookieSession) {
       setAccount(null);
       return;
     }
@@ -116,24 +136,19 @@ export default function App() {
       return;
     }
     try {
-      const token =
-        tokenOverride ||
-        propSession?.token ||
-        (auth.currentUser ? await auth.currentUser.getIdToken() : null);
-      if (!token) return;
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'fetch',
+        ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),
+      };
       const lbQuery =
         leaderboardPartnerId && leaderboardPartnerId !== 'all'
           ? `?partnerId=${encodeURIComponent(leaderboardPartnerId)}`
           : '';
       const [accRes, lbRes] = await Promise.all([
-        fetch('/api/account/summary', {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-        fetch(`/api/competition/leaderboard${lbQuery}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
+        fetch('/api/account/summary', { credentials: 'include', headers }),
+        fetch(`/api/competition/leaderboard${lbQuery}`, { credentials: 'include', headers }),
       ]);
-      if (accRes.status === 401 && propSession?.token) {
+      if (accRes.status === 401 && propSessionRef.current) {
         setPropSession(null);
         setAccount(null);
         return;
@@ -163,7 +178,70 @@ export default function App() {
       }
       console.error('Failed to load account summary:', err);
     }
-  }, [propSession, leaderboardPartnerId]);
+  }, [leaderboardPartnerId]);
+
+  // Verify persistent HttpOnly trader session from Firestore at startup (never create fake $10k fallback)
+  useEffect(() => {
+    try {
+      localStorage.removeItem('usyfx_prac_session');
+    } catch {
+      // ignore storage errors
+    }
+    let active = true;
+    const checkSession = async () => {
+      try {
+        const res = await fetch('/api/propfirm/me', {
+          credentials: 'include',
+          headers: { 'X-Requested-With': 'fetch' },
+        });
+        if (!active) return;
+        if (res.ok) {
+          const data = (await res.json()) as {
+            ok?: boolean;
+            account?: {
+              loginId: string;
+              traderName: string;
+              accountSize: number;
+              competitionName: string;
+              partnerId?: string;
+              partnerName?: string;
+            };
+            summary?: AccountSummary;
+          };
+          if (data.ok && data.account) {
+            setPropSession({
+              token: '',
+              loginId: data.account.loginId,
+              traderName: data.account.traderName,
+              accountSize: data.account.accountSize,
+              competitionName: data.account.competitionName,
+              partnerId: data.account.partnerId,
+              partnerName: data.account.partnerName,
+            });
+            if (data.summary) {
+              setAccount(data.summary);
+            }
+          } else {
+            setPropSession(null);
+            setAccount(null);
+          }
+        } else {
+          setPropSession(null);
+          if (!auth.currentUser) {
+            setAccount(null);
+          }
+        }
+      } catch {
+        // Keep unauthenticated if backend cannot verify session
+      } finally {
+        if (active) setPropSessionChecked(true);
+      }
+    };
+    void checkSession();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (isTraderSignedIn) {
@@ -179,7 +257,9 @@ export default function App() {
 
       if (!firebaseUser) {
         setUserProfile(null);
-        setAccount(null);
+        if (!propSessionRef.current) {
+          setAccount(null);
+        }
         return;
       }
 
@@ -497,15 +577,21 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/demo/trade', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(payload),
     });
     const data = (await res.json()) as { error?: string };
+    if (res.status === 401 && propSessionRef.current) {
+      setPropSession(null);
+      setAccount(null);
+    }
     if (!res.ok) throw new Error(data.error || 'Order execution failed.');
-    await fetchAccountAndLeaderboard();
+    await fetchAccountAndLeaderboard(true, token || undefined);
   };
 
   const handleModifyTrade = async (
@@ -516,8 +602,10 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/demo/modify', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ tradeId, stopLoss, takeProfit }),
@@ -531,8 +619,10 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/demo/cancel', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ tradeId }),
@@ -546,8 +636,10 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/account/leverage', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ leverage }),
@@ -561,8 +653,10 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/demo/close', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ tradeId }),
@@ -578,7 +672,9 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/demo/reset', {
       method: 'POST',
+      credentials: 'include',
       headers: {
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
     });
@@ -591,8 +687,10 @@ export default function App() {
     const token = await getIdToken();
     const res = await fetch('/api/challenge/start', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'fetch',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ accountSize }),
@@ -719,10 +817,51 @@ export default function App() {
     { id: 'menu', label: t.tabs.menu, icon: <Menu className="w-5 h-5" /> },
   ];
 
+  const activePartnerBrand =
+    (propSession?.partnerName && propSession.partnerName.trim()) ||
+    (account?.partnerName && account.partnerName.trim()) ||
+    '';
+  const activeBrandName = activePartnerBrand || t.brand;
+
+  useEffect(() => {
+    document.title = activePartnerBrand
+      ? `${activePartnerBrand} — Trading Terminal`
+      : 'Savannah — Forex & Trading Platform';
+  }, [activePartnerBrand]);
+
+  if (!propSessionChecked || !authReady) {
+    return (
+      <div className="min-h-[100dvh] w-full bg-[#090C11] flex items-center justify-center">
+        <div className="w-8 h-8 rounded-full border-2 border-[#089981]/30 border-t-[#089981] animate-spin" />
+      </div>
+    );
+  }
+
+  if (!propSession && !user) {
+    return (
+      <PropFirmLoginModal
+        lang={lang}
+        standalone
+        initialLoginId={prefillLoginId}
+        onAdminSignIn={() => void handleSignIn()}
+        onSuccess={(session) => {
+          setPropSession(session);
+          setPrefillLoginId('');
+          setActiveTab('compete');
+          void fetchAccountAndLeaderboard(true, session.token);
+        }}
+      />
+    );
+  }
+
   return (
     <div className="h-[100dvh] w-full overflow-hidden flex flex-col bg-black text-slate-100">
-      {/* Compact Top Bar (44px) */}
-      <header className="shrink-0 z-30 h-11 w-full border-b border-zinc-900 bg-black/95 backdrop-blur-md">
+      {/* Compact Top Bar (44px) — hidden on mobile chart view to maximize analysis canvas */}
+      <header
+        className={`shrink-0 z-30 h-11 w-full border-b border-zinc-900 bg-black/95 backdrop-blur-md ${
+          activeTab === 'chart' ? 'hidden md:block' : ''
+        }`}
+      >
         <div className="h-full max-w-6xl mx-auto px-3 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
@@ -731,12 +870,12 @@ export default function App() {
           >
             <img
               src="/src/assets/images/usy_fx_logo_mark_1797495998483.jpg"
-              alt="Usy FX Academy"
+              alt={activeBrandName}
               referrerPolicy="no-referrer"
               className="w-7 h-7 rounded-lg object-cover border border-zinc-800"
             />
             <span className="font-display text-sm sm:text-base font-bold tracking-tight text-white">
-              {t.brand}
+              {activeBrandName}
             </span>
           </button>
 
@@ -865,9 +1004,14 @@ export default function App() {
             propSession={propSession}
             onOpenPropLogin={() => setShowPropLoginModal(true)}
             onLogoutPropAccount={() => {
-              setPropSession(null);
-              setAccount(null);
-              void fetchAccountAndLeaderboard(false);
+              void fetch('/api/propfirm/logout', {
+                method: 'POST',
+                credentials: 'include',
+                headers: { 'X-Requested-With': 'fetch' },
+              }).finally(() => {
+                setPropSession(null);
+                setAccount(null);
+              });
             }}
             onOpenChart={(sym) => {
               if (sym) setSelectedSymbol(sym);
@@ -950,9 +1094,11 @@ export default function App() {
       {showPropLoginModal && (
         <PropFirmLoginModal
           lang={lang}
+          initialLoginId={prefillLoginId}
           onClose={() => setShowPropLoginModal(false)}
           onSuccess={(session) => {
             setPropSession(session);
+            setPrefillLoginId('');
             setShowPropLoginModal(false);
             setActiveTab('compete');
             void fetchAccountAndLeaderboard(true, session.token);

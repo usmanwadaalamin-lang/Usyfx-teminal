@@ -2,7 +2,8 @@ export interface MarketQuote {
   symbol: string;
   name: string;
   nameHa: string;
-  category: 'forex' | 'metals' | 'crypto';
+  category: 'forex' | 'metals' | 'indices' | 'crypto';
+  subGroup?: 'majors' | 'crosses' | 'exotics' | 'metals' | 'energy' | 'indices' | 'crypto';
   price: number;
   changeAbs: number;
   changePct: number;

@@ -27,6 +27,7 @@ import {
   analyzeMarketStructure,
   calculateRecommendedLotSize,
 } from '../lib/technicals';
+import { INDICATOR_CATALOG, type IndicatorCategory } from '../lib/indicatorCatalog';
 import { type AccountSummary, type CandlePoint, type MarketQuote } from '../types';
 import { type ChartTypeMode, DEFAULT_INDICATORS, type IndicatorConfig, type PriceAlertItem } from './CandleChart';
 
@@ -139,6 +140,8 @@ export const AnalysisHubSheet: React.FC<Props> = ({
   const [alertCond, setAlertCond] = useState<'above' | 'below'>('above');
   const [riskPct, setRiskPct] = useState('1');
   const [slPips, setSlPips] = useState(() => String(analysis.suggestedSlPips));
+  const [indSearch, setIndSearch] = useState('');
+  const [indCat, setIndCat] = useState<'all' | IndicatorCategory>('all');
   const [ideaText, setIdeaText] = useState('');
   const [scriptText, setScriptText] = useState(() => {
     try {
@@ -152,7 +155,7 @@ export const AnalysisHubSheet: React.FC<Props> = ({
   });
 
   const recommendedLot = calculateRecommendedLotSize(
-    account?.demoEquityUsd ?? 10000,
+    account?.demoEquityUsd ?? 0,
     Number(riskPct) || 1,
     Number(slPips) || analysis.suggestedSlPips,
     symbol,
@@ -507,126 +510,149 @@ export const AnalysisHubSheet: React.FC<Props> = ({
             </>
           )}
 
-          {/* INDICATORS SUB-PANEL */}
-          {panel === 'indicators' && (
-            <div className="space-y-3">
-              <div className="space-y-2">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 px-0.5">
-                  Trend & Price Overlays
-                </p>
-                {(
-                  [
-                    { key: 'ema20', label: 'EMA 20 (Fast Trend)', val: analysis.ema20, color: 'text-amber-400' },
-                    { key: 'ema50', label: 'EMA 50 (Swing Trend)', val: analysis.ema50, color: 'text-sky-400' },
-                    { key: 'ema200', label: 'EMA 200 (Major Trend)', val: analysis.ema200, color: 'text-pink-400' },
-                    { key: 'sma20', label: 'SMA 20 (Moving Avg)', val: analysis.sma20, color: 'text-purple-400' },
-                    { key: 'sma50', label: 'SMA 50 (Moving Avg)', val: analysis.sma50, color: 'text-teal-400' },
-                    {
-                      key: 'bb',
-                      label: 'Bollinger Bands (20, 2)',
-                      val: analysis.bbUpper && analysis.bbLower ? `${analysis.bbLower} – ${analysis.bbUpper}` : null,
-                      color: 'text-blue-400',
-                    },
-                    { key: 'vwap', label: 'VWAP (Intraday)', val: analysis.vwap, color: 'text-orange-400' },
-                    { key: 'volume', label: 'Volume (Tick Activity)', val: 'Histogram overlay', color: 'text-emerald-400' },
-                    { key: 'killzones', label: 'Killzones (ASIA / LON / NY)', val: '00–05 / 07–10 / 12–15 UTC', color: 'text-cyan-300' },
-                    { key: 'dayBreaks', label: 'Day Separators (Dashed)', val: 'Vertical UTC lines', color: 'text-blue-400' },
-                  ] as const
-                ).map((item) => {
-                  const active = indicators[item.key];
-                  return (
+          {/* INDICATORS SUB-PANEL (All 37 Global Indicators) */}
+          {panel === 'indicators' && (() => {
+            const q = indSearch.trim().toLowerCase();
+            const filtered = INDICATOR_CATALOG.filter((item) => {
+              if (indCat !== 'all' && item.category !== indCat) return false;
+              if (!q) return true;
+              return (
+                item.label.toLowerCase().includes(q) ||
+                item.shortLabel.toLowerCase().includes(q) ||
+                item.description.toLowerCase().includes(q)
+              );
+            });
+            const activeCount = INDICATOR_CATALOG.filter((i) => indicators[i.key]).length;
+            const liveValMap: Partial<Record<keyof IndicatorConfig, string>> = {
+              ema20: analysis.ema20 !== null ? String(analysis.ema20) : undefined,
+              ema50: analysis.ema50 !== null ? String(analysis.ema50) : undefined,
+              ema200: analysis.ema200 !== null ? String(analysis.ema200) : undefined,
+              sma20: analysis.sma20 !== null ? String(analysis.sma20) : undefined,
+              sma50: analysis.sma50 !== null ? String(analysis.sma50) : undefined,
+              vwap: analysis.vwap !== null ? String(analysis.vwap) : undefined,
+              bb: analysis.bbUpper !== null && analysis.bbLower !== null ? `${analysis.bbLower} – ${analysis.bbUpper}` : undefined,
+              supertrend: analysis.supertrend !== null ? `${analysis.supertrend} (${analysis.supertrendDir})` : undefined,
+              rsi: analysis.rsi !== null ? `${analysis.rsi} · ${analysis.rsiZone}` : undefined,
+              macd: analysis.macd !== null && analysis.macdSignal !== null ? `${analysis.macd} / ${analysis.macdSignal}` : undefined,
+              stoch: analysis.stochK !== null ? `%K ${analysis.stochK}` : undefined,
+              cci: analysis.cci !== null ? `${analysis.cci}` : undefined,
+              adx: analysis.adx !== null ? `ADX ${analysis.adx}` : undefined,
+              atr: analysis.atr !== null ? `${analysis.atr}` : undefined,
+              williamsR: analysis.williamsR !== null ? `${analysis.williamsR}` : undefined,
+              mfi: analysis.mfi !== null ? `${analysis.mfi}` : undefined,
+            };
+            return (
+              <div className="space-y-3">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={indSearch}
+                    onChange={(e) => setIndSearch(e.target.value)}
+                    placeholder={lang === 'ha' ? 'Bincika indicator (RSI, EMA, Ichimoku...)' : 'Search indicators (RSI, EMA, Ichimoku...)'}
+                    className="flex-1 min-h-[38px] rounded-xl bg-[#1E1F23] border border-white/10 px-3 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#2962FF]"
+                  />
+                  {activeCount > 0 && (
                     <button
-                      key={item.key}
                       type="button"
-                      onClick={() => {
-                        onSetIndicators({ ...indicators, [item.key]: !active });
-                        onSetChartMode('native');
-                      }}
-                      className="w-full rounded-xl bg-[#1E1F23] border border-white/[0.06] px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#26282F] transition"
+                      onClick={() => onSetIndicators({ ...DEFAULT_INDICATORS, showGrid: indicators.showGrid })}
+                      className="min-h-[38px] px-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-[11px] font-bold text-rose-300 shrink-0 hover:bg-rose-500/25 transition"
                     >
-                      <div>
-                        <p className={`text-sm font-semibold ${item.color}`}>{item.label}</p>
-                        <p className="text-[11px] font-mono text-zinc-400">{item.val ?? '--'}</p>
-                      </div>
-                      <span
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
-                          active ? 'bg-[#2962FF] text-white' : 'bg-zinc-800 text-zinc-400'
+                      Clear ({activeCount})
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+                  {(
+                    [
+                      ['all', `All (${INDICATOR_CATALOG.length})`],
+                      ['trend', 'Trend'],
+                      ['volatility', 'Volatility'],
+                      ['oscillator', 'Oscillators'],
+                      ['session', 'Sessions'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setIndCat(id)}
+                      className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold whitespace-nowrap transition shrink-0 ${
+                        indCat === id
+                          ? 'bg-[#2962FF] text-white'
+                          : 'bg-[#1E1F23] text-zinc-400 border border-white/[0.06] hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-1.5">
+                  {filtered.map((item) => {
+                    const active = Boolean(indicators[item.key]);
+                    const liveTxt = liveValMap[item.key];
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => {
+                          onSetIndicators({ ...indicators, [item.key]: !active });
+                          onSetChartMode('native');
+                        }}
+                        className={`w-full rounded-xl border px-3.5 py-2.5 flex items-center justify-between text-left transition ${
+                          active
+                            ? 'bg-[#2962FF]/10 border-[#2962FF]/40'
+                            : 'bg-[#1E1F23] border-white/[0.06] hover:bg-[#26282F]'
                         }`}
                       >
-                        {active ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+                        <div className="min-w-0 pr-2">
+                          <p className={`text-[13px] font-semibold truncate ${item.color}`}>
+                            {item.label}
+                            {item.isPane && (
+                              <span className="ml-1.5 text-[9px] uppercase px-1 py-0.5 rounded bg-white/10 text-zinc-300 font-bold">
+                                Pane
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-[11px] font-mono text-zinc-400 truncate">
+                            {liveTxt ? `${liveTxt} · ${item.description}` : item.description}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-bold shrink-0 ${
+                            active ? 'bg-[#2962FF] text-white' : 'bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          {active ? 'ON' : 'OFF'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {filtered.length === 0 && (
+                    <p className="text-center text-xs text-zinc-500 py-6">
+                      {lang === 'ha' ? 'Ba a sami indicator mai wannan suna ba.' : 'No indicators match your search.'}
+                    </p>
+                  )}
+                </div>
 
-              <div className="space-y-2 pt-1">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400 px-0.5">
-                  Oscillator Sub-Panes (Below Chart)
-                </p>
-                {(
-                  [
-                    {
-                      key: 'rsi',
-                      label: 'RSI (14)',
-                      val: analysis.rsi !== null ? `${analysis.rsi} · ${analysis.rsiZone}` : 'Relative Strength Index',
-                      color: 'text-purple-400',
-                    },
-                    {
-                      key: 'macd',
-                      label: 'MACD (12, 26, 9)',
-                      val:
-                        analysis.macd !== null && analysis.macdSignal !== null
-                          ? `${analysis.macd} / Sig ${analysis.macdSignal}`
-                          : 'Momentum & Signal Histogram',
-                      color: 'text-blue-400',
-                    },
-                  ] as const
-                ).map((item) => {
-                  const active = indicators[item.key];
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => {
-                        onSetIndicators({ ...indicators, [item.key]: !active });
-                        onSetChartMode('native');
-                      }}
-                      className="w-full rounded-xl bg-[#1E1F23] border border-white/[0.06] px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-[#26282F] transition"
-                    >
-                      <div>
-                        <p className={`text-sm font-semibold ${item.color}`}>{item.label}</p>
-                        <p className="text-[11px] font-mono text-zinc-400">{item.val}</p>
-                      </div>
-                      <span
-                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
-                          active ? 'bg-[#2962FF] text-white' : 'bg-zinc-800 text-zinc-400'
-                        }`}
-                      >
-                        {active ? 'ON' : 'OFF'}
-                      </span>
-                    </button>
-                  );
-                })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: number[] = [];
+                    if (analysis.support) next.push(analysis.support);
+                    if (analysis.resistance) next.push(analysis.resistance);
+                    onSetDrawnLevels(next);
+                    onSetChartMode('native');
+                    onNotify('Auto S/R lines pinned.');
+                    onClose();
+                  }}
+                  className="w-full min-h-[44px] rounded-xl bg-purple-600/25 border border-purple-500/40 text-xs font-bold text-purple-200 hover:bg-purple-600/35 transition"
+                >
+                  Pin Auto Support & Resistance
+                </button>
               </div>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const next: number[] = [];
-                  if (analysis.support) next.push(analysis.support);
-                  if (analysis.resistance) next.push(analysis.resistance);
-                  onSetDrawnLevels(next);
-                  onSetChartMode('native');
-                  onNotify('Auto S/R lines pinned.');
-                  onClose();
-                }}
-                className="w-full min-h-[44px] rounded-xl bg-purple-600/25 border border-purple-500/40 text-xs font-bold text-purple-200 hover:bg-purple-600/35 transition"
-              >
-                Pin Auto Support & Resistance
-              </button>
-            </div>
-          )}
+            );
+          })()}
 
           {/* COMPARE SUB-PANEL */}
           {panel === 'compare' && (
@@ -892,21 +918,8 @@ export const AnalysisHubSheet: React.FC<Props> = ({
               <div className="rounded-xl bg-[#1E1F23] p-3 space-y-1.5">
                 <p className="text-[11px] font-bold text-zinc-400 uppercase">Active Indicators</p>
                 <p className="text-zinc-200">
-                  {[
-                    indicators.ema20 && 'EMA 20',
-                    indicators.ema50 && 'EMA 50',
-                    indicators.ema200 && 'EMA 200',
-                    indicators.sma20 && 'SMA 20',
-                    indicators.sma50 && 'SMA 50',
-                    indicators.bb && 'Bollinger Bands',
-                    indicators.vwap && 'VWAP',
-                    indicators.volume && 'Volume',
-                    indicators.rsi && 'RSI (14)',
-                    indicators.macd && 'MACD (12,26,9)',
-                    indicators.killzones && 'Killzones (ASIA/LON/NY)',
-                    indicators.dayBreaks && 'Day Breaks',
-                  ]
-                    .filter(Boolean)
+                  {INDICATOR_CATALOG.filter((item) => indicators[item.key])
+                    .map((item) => item.shortLabel)
                     .join(', ') || 'None'}
                 </p>
               </div>

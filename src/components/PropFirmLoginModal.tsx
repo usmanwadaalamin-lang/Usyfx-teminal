@@ -7,6 +7,7 @@ interface Props {
   lang: Lang;
   initialLoginId?: string;
   standalone?: boolean;
+  externalError?: string | null;
   onAdminSignIn?: () => void;
   onSuccess: (session: PropSessionState) => void;
   onClose?: () => void;
@@ -16,6 +17,7 @@ export const PropFirmLoginModal: React.FC<Props> = ({
   lang,
   initialLoginId = '',
   standalone = false,
+  externalError = null,
   onAdminSignIn,
   onSuccess,
   onClose,
@@ -190,9 +192,9 @@ export const PropFirmLoginModal: React.FC<Props> = ({
             </div>
           </label>
 
-          {error && (
+          {(error || externalError) && (
             <p className="rounded-xl border border-[#F23645]/40 bg-[#F23645]/10 px-3 py-2 text-xs text-red-200">
-              {error}
+              {error || externalError}
             </p>
           )}
 

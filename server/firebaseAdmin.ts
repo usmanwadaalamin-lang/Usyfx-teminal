@@ -212,6 +212,11 @@ function parseServiceAccountJson(raw: string): ServiceAccount {
       'FIREBASE_SERVICE_ACCOUNT is missing required fields (project_id, client_email, private_key).',
     );
   }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clientEmail)) {
+    throw new Error(
+      'FIREBASE_SERVICE_ACCOUNT has an invalid client_email format.',
+    );
+  }
 
   return {
     projectId,
@@ -295,9 +300,13 @@ function initFirebaseAdmin(): App | null {
           'FIREBASE_PROJECT_ID is required when using FIREBASE_CLIENT_EMAIL and FIREBASE_PRIVATE_KEY.',
         );
       }
+      const cleanEmail = stripOuterQuotes(envClientEmail);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        throw new Error('FIREBASE_CLIENT_EMAIL does not look like a valid service account email.');
+      }
       const sa: ServiceAccount = {
         projectId,
-        clientEmail: stripOuterQuotes(envClientEmail),
+        clientEmail: cleanEmail,
         privateKey: normalizePrivateKey(envPrivateKey),
       };
       cachedProjectId = projectId;
@@ -362,6 +371,32 @@ export function getAdminDb(): Firestore | null {
 export function hasExplicitServiceAccount(): boolean {
   initFirebaseAdmin();
   return cachedMode === 'service_account_json' || cachedMode === 'env_vars';
+}
+
+export async function verifyAdminCredential(): Promise<{ ok: boolean; reason?: string }> {
+  const app = initFirebaseAdmin();
+  if (!app) {
+    return { ok: false, reason: cachedInitError || 'Firebase Admin SDK is not initialized.' };
+  }
+  const cred = app.options.credential;
+  if (!cred || typeof cred.getAccessToken !== 'function') {
+    return { ok: false, reason: 'No valid OAuth credential provider configured on Firebase Admin app.' };
+  }
+  try {
+    const token = await cred.getAccessToken();
+    if (!token || !token.access_token) {
+      return { ok: false, reason: 'OAuth credential returned an empty access token.' };
+    }
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to mint OAuth2 access token.';
+    return { ok: false, reason: msg };
+  }
+}
+
+export function clearFailedFirestoreCache(reason: string): void {
+  cachedDb = null;
+  cachedInitError = reason;
 }
 
 export function getFirebaseAdminInfo() {

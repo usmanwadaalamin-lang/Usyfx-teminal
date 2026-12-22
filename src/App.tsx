@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { computeInstrumentPnlUsd } from '../shared/instruments.ts';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   addDoc,
@@ -98,6 +99,7 @@ export default function App() {
     }
   });
   const [showPropLoginModal, setShowPropLoginModal] = useState(false);
+  const [loginGateError, setLoginGateError] = useState<string | null>(null);
 
   // Firestore Collections
   const [courses, setCourses] = useState<CourseItem[]>(STARTER_COURSES);
@@ -107,8 +109,12 @@ export default function App() {
 
   const t = UI_COPY[lang];
   const isAdmin =
-    userProfile?.role === 'admin' || user?.email === BOOTSTRAP_ADMIN_EMAIL;
-  const isTraderSignedIn = Boolean(propSession || user);
+    userProfile?.role === 'admin' ||
+    user?.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase();
+  const isAdminUser = Boolean(
+    user && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase(),
+  );
+  const isTraderSignedIn = Boolean(propSession || isAdminUser);
 
   const getFirebaseAdminToken = useCallback(async (): Promise<string | null> => {
     if (!auth.currentUser) return null;
@@ -263,6 +269,22 @@ export default function App() {
         return;
       }
 
+      if (
+        firebaseUser.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase() &&
+        !propSessionRef.current
+      ) {
+        setUser(null);
+        setUserProfile(null);
+        setAccount(null);
+        setLoginGateError(
+          lang === 'ha'
+            ? 'Ba a yarda da asusun kyauta ba. Sayi asusun Prop Firm sannan ka shiga da Login ID da Password dinka.'
+            : 'Free accounts are disabled. Please purchase a Prop Firm account and log in with your Login ID and Password.',
+        );
+        void signOut(auth).catch(() => {});
+        return;
+      }
+
       const userPath = `users/${firebaseUser.uid}`;
       try {
         const userRef = doc(db, 'users', firebaseUser.uid);
@@ -349,11 +371,15 @@ export default function App() {
     };
   }, []);
 
-  // Load Candlestick History cleanly; live candle ticks stream via quotes every 1s
+  // Load Candlestick History cleanly with per-view cache; never overwrite full history with a tiny fallback
+  const candleCacheRef = useRef<Record<string, CandlePoint[]>>({});
   useEffect(() => {
     let active = true;
     let inFlight = false;
-    setCandles([]);
+    const key = `${selectedSymbol}:${timeframe}`;
+    const cachedView = candleCacheRef.current[key];
+    setCandles(cachedView && cachedView.length > 0 ? cachedView : []);
+
     const loadCandles = async () => {
       if (inFlight) return;
       inFlight = true;
@@ -365,11 +391,16 @@ export default function App() {
         );
         if (!res.ok) return;
         const data = (await res.json()) as { candles: CandlePoint[] };
-        if (active && Array.isArray(data.candles)) {
+        if (active && Array.isArray(data.candles) && data.candles.length > 0) {
+          const prev = candleCacheRef.current[key] || [];
+          if (data.candles.length <= 3 && prev.length > 10) {
+            return;
+          }
+          candleCacheRef.current[key] = data.candles;
           setCandles(data.candles);
         }
       } catch {
-        // Ignore offline error
+        // Ignore offline error; keep cached candles visible
       } finally {
         inFlight = false;
       }
@@ -431,12 +462,7 @@ export default function App() {
       const updatedOpen = prev.openTrades.map((tr) => {
         const q = quoteMap[tr.symbol];
         const px = q ? (tr.side === 'BUY' ? q.bid : q.ask) : (tr.currentPrice ?? tr.entryPrice);
-        const diff = tr.side === 'BUY' ? px - tr.entryPrice : tr.entryPrice - px;
-        let pnl = diff * tr.lotSize * 100000;
-        if (tr.symbol === 'BTC/USD') pnl = diff * tr.lotSize;
-        else if (tr.symbol === 'XAU/USD') pnl = diff * tr.lotSize * 100;
-        else if (tr.symbol === 'USD/JPY') pnl = (diff / px) * tr.lotSize * 100000;
-        else if (tr.symbol === 'USD/NGN') pnl = (diff / px) * tr.lotSize * 10000;
+        const pnl = computeInstrumentPnlUsd(tr.symbol, tr.side, tr.lotSize, tr.entryPrice, px);
         const rounded = Number(pnl.toFixed(2));
         floatingTotal += rounded;
         return { ...tr, currentPrice: px, floatingPnlUsd: rounded };
@@ -543,8 +569,17 @@ export default function App() {
   const handleSignIn = async () => {
     if (signInPendingRef.current) return;
     signInPendingRef.current = true;
+    setLoginGateError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
+      const cred = await signInWithPopup(auth, googleProvider);
+      if (cred.user.email?.toLowerCase() !== BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) {
+        await signOut(auth);
+        setLoginGateError(
+          lang === 'ha'
+            ? 'Wannan shigar Google ta Admin ce kawai. Sayi asusun Prop Firm ka shiga da Login ID da Password dinka.'
+            : 'Google sign-in is reserved for Admin only. Purchase a Prop Firm account and log in with your Login ID and Password.',
+        );
+      }
     } catch (err) {
       const code = (err as { code?: string } | null)?.code;
       if (code === 'auth/cancelled-popup-request' || code === 'auth/popup-closed-by-user') {
@@ -680,35 +715,11 @@ export default function App() {
   };
 
   const handleResetDemo = async () => {
-    const token = await getIdToken();
-    const res = await fetch('/api/demo/reset', {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'X-Requested-With': 'fetch',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    });
-    if (res.ok) {
-      await fetchAccountAndLeaderboard();
-    }
+    setShowPropLoginModal(true);
   };
 
-  const handleStartChallenge = async (accountSize: number) => {
-    const token = await getIdToken();
-    const res = await fetch('/api/challenge/start', {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'fetch',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ accountSize }),
-    });
-    if (res.ok) {
-      await fetchAccountAndLeaderboard();
-    }
+  const handleStartChallenge = async (_accountSize: number) => {
+    setShowPropLoginModal(true);
   };
 
   const handleSendCommunityMessage = async (
@@ -848,14 +859,16 @@ export default function App() {
     );
   }
 
-  if (!propSession && !user) {
+  if (!propSession && !isAdminUser) {
     return (
       <PropFirmLoginModal
         lang={lang}
         standalone
+        externalError={loginGateError}
         initialLoginId={prefillLoginId}
         onAdminSignIn={() => void handleSignIn()}
         onSuccess={(session) => {
+          setLoginGateError(null);
           setPropSession(session);
           setPrefillLoginId('');
           setActiveTab('compete');

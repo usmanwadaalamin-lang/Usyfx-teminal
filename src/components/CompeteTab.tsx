@@ -158,7 +158,7 @@ export const CompeteTab: React.FC<Props> = ({
   }, [account?.openTrades?.length]);
 
   const pf = account?.propFirm;
-  const accountSize = pf?.accountSize ?? 10000;
+  const accountSize = pf?.accountSize ?? 0;
   const phase = pf?.phase ?? 'PHASE_1';
   const equity = account?.demoEquityUsd ?? accountSize;
   const balance = account?.demoBalanceUsd ?? accountSize;
@@ -166,8 +166,8 @@ export const CompeteTab: React.FC<Props> = ({
   const freeMargin = account?.freeMarginUsd ?? equity;
   const marginLevel = account?.marginLevelPct ?? null;
   const leverage = account?.leverage ?? 100;
-  const profitUsd = equity - accountSize;
-  const returnPct = (profitUsd / accountSize) * 100;
+  const profitUsd = accountSize > 0 ? equity - accountSize : 0;
+  const returnPct = accountSize > 0 ? (profitUsd / accountSize) * 100 : 0;
   const pendingOrders = account?.pendingOrders || [];
 
   const phase1TargetPct = pf?.phase1TargetPct ?? 8;
@@ -178,7 +178,7 @@ export const CompeteTab: React.FC<Props> = ({
 
   const targetPct = pf?.profitTargetPct ?? (phase === 'PHASE_2' ? phase2TargetPct : phase === 'FUNDED' ? 0 : phase1TargetPct);
   const targetUsd = pf?.profitTargetUsd ?? (accountSize * targetPct) / 100;
-  const profitProgress = targetUsd > 0 ? Math.min(100, Math.max(0, (profitUsd / targetUsd) * 100)) : 100;
+  const profitProgress = targetUsd > 0 ? Math.min(100, Math.max(0, (profitUsd / targetUsd) * 100)) : accountSize > 0 ? 100 : 0;
 
   const dailyLimit = pf?.dailyLossLimitUsd ?? (accountSize * dailyMaxPct) / 100;
   const dailyUsed = pf?.dailyLossUsedUsd ?? 0;
@@ -236,7 +236,7 @@ export const CompeteTab: React.FC<Props> = ({
     pf?.startedAt || pf?.equityCurve?.[0]?.time || new Date().toISOString(),
   );
   const endDateLabel = formatChallengeDate(pf?.fundedAt || null);
-  const canStartNewTier = isSignedIn && !propSession && !account?.isPropAccount;
+  const canStartNewTier = false;
 
   const handleOpenDashboard = () => {
     setShowDashboardDetails(true);
@@ -496,15 +496,6 @@ export const CompeteTab: React.FC<Props> = ({
                 )}
               </div>
             </div>
-            {canStartNewTier && (
-              <button
-                type="button"
-                onClick={() => void onResetDemo()}
-                className="min-h-[34px] px-3 rounded-lg bg-[#F23645] text-white font-bold"
-              >
-                {lang === 'ha' ? 'Sake Farawa' : 'Retry Challenge'}
-              </button>
-            )}
           </div>
         )}
 

@@ -1373,7 +1373,7 @@ export const MenuHubTab: React.FC<Props> = ({
           </p>
           <p className="text-xs font-mono text-zinc-400">
             {lang === 'ha' ? 'Asusun Kasuwa' : 'Live Equity'}: $
-            {(account?.demoEquityUsd ?? 10000).toLocaleString('en-US', { minimumFractionDigits: 2 })}
+            {(account?.demoEquityUsd ?? 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}
           </p>
         </div>
         {isSignedIn ? (

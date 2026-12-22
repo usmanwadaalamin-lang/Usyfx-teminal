@@ -40,6 +40,12 @@ import { analyzeMarketStructure } from '../lib/technicals';
 import { type AccountSummary, type CandlePoint, type DemoTradeItem, type MarketQuote } from '../types';
 import { AnalysisHubSheet, type HubPanel } from './AnalysisHubSheet';
 import {
+  computeInstrumentMarginUsd,
+  CURRENCY_BADGE_MAP,
+  getInstrumentPipUnit,
+} from '../../shared/instruments.ts';
+import { INDICATOR_CATALOG } from '../lib/indicatorCatalog';
+import {
   CandleChart,
   type ChartTypeMode,
   DEFAULT_INDICATORS,
@@ -123,37 +129,31 @@ function computePips(
   current: number,
 ): number {
   const diff = side === 'BUY' ? current - entry : entry - current;
-  let unit = 0.0001;
-  if (symbol === 'USD/JPY') unit = 0.01;
-  else if (symbol === 'XAU/USD' || symbol === 'USD/NGN') unit = 0.1;
-  else if (symbol === 'BTC/USD') unit = 1;
+  const unit = getInstrumentPipUnit(symbol);
   return Number((diff / unit).toFixed(1));
 }
 
 function renderPairBadge(symbol: string) {
-  const palette: Record<string, [string, string, string, string]> = {
-    'EUR/USD': ['#1D4ED8', '#B91C1C', 'EU', 'US'],
-    'GBP/USD': ['#1E3A8A', '#B91C1C', 'UK', 'US'],
-    'USD/JPY': ['#B91C1C', '#E2E8F0', 'US', 'JP'],
-    'XAU/USD': ['#D97706', '#B91C1C', 'Au', 'US'],
-    'BTC/USD': ['#F59E0B', '#B91C1C', '₿', 'US'],
-    'USD/NGN': ['#B91C1C', '#059669', 'US', 'NG'],
-  };
-  const [c1, c2, l1, l2] = palette[symbol] || ['#089981', '#2962FF', symbol.slice(0, 2), symbol.slice(-2)];
+  const parts = symbol.includes('/') ? symbol.split('/') : [symbol, ''];
+  const [b1, b2] = parts;
+  const [c1, l1] = CURRENCY_BADGE_MAP[b1] || ['#089981', b1.slice(0, 2)];
+  const [c2, l2] = b2 ? (CURRENCY_BADGE_MAP[b2] || ['#2962FF', b2.slice(0, 2)]) : ['', ''];
   return (
     <span className="relative inline-flex items-center w-6 h-4 shrink-0" aria-hidden="true">
       <span
-        className="w-3.5 h-3.5 rounded-full text-[7px] font-extrabold text-white flex items-center justify-center border border-black"
-        style={{ backgroundColor: c1 }}
+        className="w-3.5 h-3.5 rounded-full text-[6.5px] font-extrabold flex items-center justify-center border border-black"
+        style={{ backgroundColor: c1, color: c1 === '#E2E8F0' ? '#0F172A' : '#FFFFFF' }}
       >
         {l1}
       </span>
-      <span
-        className="-ml-1.5 mt-1 w-3.5 h-3.5 rounded-full text-[7px] font-extrabold flex items-center justify-center border border-black"
-        style={{ backgroundColor: c2, color: c2 === '#E2E8F0' ? '#0F172A' : '#FFFFFF' }}
-      >
-        {l2}
-      </span>
+      {b2 && (
+        <span
+          className="-ml-1.5 mt-1 w-3.5 h-3.5 rounded-full text-[6.5px] font-extrabold flex items-center justify-center border border-black"
+          style={{ backgroundColor: c2, color: c2 === '#E2E8F0' ? '#0F172A' : '#FFFFFF' }}
+        >
+          {l2}
+        </span>
+      )}
     </span>
   );
 }
@@ -186,6 +186,8 @@ export const TradingChartTab: React.FC<Props> = ({
 
   // Sheets & Controls
   const [showSymbolPicker, setShowSymbolPicker] = useState(false);
+  const [pairSearch, setPairSearch] = useState('');
+  const [pairCat, setPairCat] = useState<'all' | 'majors' | 'crosses' | 'exotics' | 'metals' | 'indices' | 'crypto'>('all');
   const [showOrderSheet, setShowOrderSheet] = useState(false);
   const [showAnalysisSheet, setShowAnalysisSheet] = useState(false);
   const [analysisInitialPanel, setAnalysisInitialPanel] = useState<HubPanel>('home');
@@ -618,12 +620,7 @@ export const TradingChartTab: React.FC<Props> = ({
   const estRequiredMargin = (() => {
     const lot = Number(lotSize) || 0.1;
     const px = activeQuote?.price || 1;
-    let notional = lot * 100000 * px;
-    if (selectedSymbol === 'BTC/USD') notional = lot * px;
-    else if (selectedSymbol === 'XAU/USD') notional = lot * 100 * px;
-    else if (selectedSymbol === 'USD/JPY') notional = lot * 100000;
-    else if (selectedSymbol === 'USD/NGN') notional = lot * 10000;
-    return notional / leverage;
+    return computeInstrumentMarginUsd(selectedSymbol, lot, px, leverage);
   })();
 
   const handleOrder = async (
@@ -694,8 +691,8 @@ export const TradingChartTab: React.FC<Props> = ({
   const isPositive = (activeQuote?.changePct ?? 0) >= 0;
   const sellParts = splitPipPrice(activeQuote?.bid, activeQuote?.decimals ?? 5);
   const buyParts = splitPipPrice(activeQuote?.ask, activeQuote?.decimals ?? 5);
-  const balanceUsd = account?.demoBalanceUsd ?? 10000;
-  const equityUsd = account?.demoEquityUsd ?? 10000;
+  const balanceUsd = account?.demoBalanceUsd ?? 0;
+  const equityUsd = account?.demoEquityUsd ?? 0;
   const marginLvl = account?.marginLevelPct;
 
   const stepLot = (delta: number) => {
@@ -920,17 +917,25 @@ export const TradingChartTab: React.FC<Props> = ({
                 }
               : null);
 
-          const activeIndChips: Array<{ key: keyof IndicatorConfig; label: string; color: string; val?: string | number | null }> = [];
-          if (indicators.ema20) activeIndChips.push({ key: 'ema20', label: 'EMA 20', color: '#F59E0B', val: analysis.ema20 });
-          if (indicators.ema50) activeIndChips.push({ key: 'ema50', label: 'EMA 50', color: '#38BDF8', val: analysis.ema50 });
-          if (indicators.ema200) activeIndChips.push({ key: 'ema200', label: 'EMA 200', color: '#EC4899', val: analysis.ema200 });
-          if (indicators.sma20) activeIndChips.push({ key: 'sma20', label: 'SMA 20', color: '#A855F7', val: analysis.sma20 });
-          if (indicators.sma50) activeIndChips.push({ key: 'sma50', label: 'SMA 50', color: '#14B8A6', val: analysis.sma50 });
-          if (indicators.bb) activeIndChips.push({ key: 'bb', label: 'BB(20,2)', color: '#2962FF', val: analysis.bbUpper });
-          if (indicators.vwap) activeIndChips.push({ key: 'vwap', label: 'VWAP', color: '#FB923C', val: analysis.vwap });
-          if (indicators.volume) activeIndChips.push({ key: 'volume', label: 'Vol', color: '#10B981' });
-          if (indicators.rsi) activeIndChips.push({ key: 'rsi', label: 'RSI(14)', color: '#A855F7', val: analysis.rsi });
-          if (indicators.macd) activeIndChips.push({ key: 'macd', label: 'MACD', color: '#2962FF', val: analysis.macd });
+          const activeIndChips = INDICATOR_CATALOG.filter(
+            (i) => i.key !== 'killzones' && i.key !== 'dayBreaks' && Boolean(indicators[i.key]),
+          ).map((i) => ({
+            key: i.key,
+            label: i.shortLabel,
+            color: i.hex,
+            val:
+              i.key === 'ema20'
+                ? analysis.ema20
+                : i.key === 'ema50'
+                  ? analysis.ema50
+                  : i.key === 'rsi'
+                    ? analysis.rsi
+                    : i.key === 'adx'
+                      ? analysis.adx
+                      : i.key === 'stoch'
+                        ? analysis.stochK
+                        : undefined,
+          }));
 
           const kzVisible = Boolean(indicators.killzones || indicators.dayBreaks);
           return (
@@ -1021,7 +1026,7 @@ export const TradingChartTab: React.FC<Props> = ({
 
                   {activeIndChips.length > 0 && (
                     <div className="flex items-center gap-1 flex-wrap">
-                      {activeIndChips.map((chip) => (
+                      {activeIndChips.slice(0, 4).map((chip) => (
                         <button
                           key={chip.key}
                           type="button"
@@ -1037,6 +1042,18 @@ export const TradingChartTab: React.FC<Props> = ({
                           <X className="w-2.5 h-2.5 text-zinc-500" />
                         </button>
                       ))}
+                      {activeIndChips.length > 4 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnalysisInitialPanel('indicators');
+                            setShowAnalysisSheet(true);
+                          }}
+                          className="inline-flex items-center rounded bg-[#2962FF]/20 border border-[#2962FF]/40 px-1.5 py-0.5 text-[9.5px] font-mono text-sky-300"
+                        >
+                          +{activeIndChips.length - 4}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1743,52 +1760,118 @@ export const TradingChartTab: React.FC<Props> = ({
         <span className="truncate text-right min-w-0">{DISCLAIMER_TEXT[lang]}</span>
       </div>
 
-      {/* Symbol Picker Bottom Sheet */}
-      {showSymbolPicker && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-zinc-800 bg-[#0D1117] p-4 space-y-3 max-h-[80dvh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-white">{t.marketsTitle}</h3>
-              <button
-                type="button"
-                onClick={() => setShowSymbolPicker(false)}
-                className="min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="space-y-1.5">
-              {quotes.map((q) => (
+      {/* Symbol Picker Bottom Sheet (All 68 Global Pairs) */}
+      {showSymbolPicker && (() => {
+        const pq = pairSearch.trim().toLowerCase();
+        const filteredQuotes = quotes.filter((q) => {
+          if (pairCat !== 'all') {
+            if (pairCat === 'metals') {
+              if (q.category !== 'metals') return false;
+            } else if (pairCat === 'indices') {
+              if (q.category !== 'indices') return false;
+            } else if (pairCat === 'crypto') {
+              if (q.category !== 'crypto') return false;
+            } else if (q.subGroup !== pairCat) {
+              return false;
+            }
+          }
+          if (!pq) return true;
+          return (
+            q.symbol.toLowerCase().includes(pq) ||
+            q.name.toLowerCase().includes(pq) ||
+            q.nameHa.toLowerCase().includes(pq)
+          );
+        });
+        return (
+          <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm">
+            <div className="w-full max-w-md rounded-t-3xl sm:rounded-2xl border border-zinc-800 bg-[#0D1117] p-4 space-y-3 max-h-[84dvh] flex flex-col">
+              <div className="flex items-center justify-between shrink-0">
+                <div>
+                  <h3 className="text-sm font-bold text-white">{t.marketsTitle}</h3>
+                  <p className="text-[11px] text-zinc-500">{quotes.length} live pairs</p>
+                </div>
                 <button
-                  key={q.symbol}
                   type="button"
-                  onClick={() => {
-                    onSelectSymbol(q.symbol);
-                    setShowSymbolPicker(false);
-                  }}
-                  className={`w-full min-h-[54px] rounded-xl border p-3 flex items-center justify-between text-left transition ${
-                    q.symbol === selectedSymbol
-                      ? 'border-[#089981] bg-zinc-900'
-                      : 'border-zinc-800 bg-zinc-950 hover:border-zinc-700'
-                  }`}
+                  onClick={() => setShowSymbolPicker(false)}
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-zinc-400 hover:text-white"
                 >
-                  <div>
-                    <p className="text-sm font-bold text-white">{q.symbol}</p>
-                    <p className="text-[11px] text-zinc-400">{lang === 'ha' ? q.nameHa : q.name}</p>
-                  </div>
-                  <div className="text-right font-mono tabular-nums">
-                    <p className="text-sm font-semibold text-white">{q.price.toFixed(q.decimals)}</p>
-                    <p className={`text-[11px] ${q.changePct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'}`}>
-                      {q.changePct >= 0 ? '+' : ''}
-                      {q.changePct.toFixed(2)}%
-                    </p>
-                  </div>
+                  <X className="w-5 h-5" />
                 </button>
-              ))}
+              </div>
+              <input
+                type="text"
+                value={pairSearch}
+                onChange={(e) => setPairSearch(e.target.value)}
+                placeholder={lang === 'ha' ? 'Bincika pair (EUR, XAU, GBPJPY, NGN, BTC...)' : 'Search pairs (EUR, XAU, GBPJPY, NGN, BTC...)'}
+                className="w-full min-h-[38px] rounded-xl bg-zinc-950 border border-zinc-800 px-3 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-[#089981] shrink-0"
+              />
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 shrink-0">
+                {(
+                  [
+                    ['all', 'All'],
+                    ['majors', 'Majors'],
+                    ['crosses', 'Crosses'],
+                    ['exotics', 'Exotics'],
+                    ['metals', 'Metals/Oil'],
+                    ['indices', 'Indices'],
+                    ['crypto', 'Crypto'],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setPairCat(id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold whitespace-nowrap shrink-0 transition ${
+                      pairCat === id
+                        ? 'bg-[#089981] text-white'
+                        : 'bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="space-y-1.5 overflow-y-auto flex-1 pr-0.5">
+                {filteredQuotes.map((q) => (
+                  <button
+                    key={q.symbol}
+                    type="button"
+                    onClick={() => {
+                      onSelectSymbol(q.symbol);
+                      setShowSymbolPicker(false);
+                    }}
+                    className={`w-full min-h-[54px] rounded-xl border p-2.5 flex items-center justify-between text-left transition ${
+                      q.symbol === selectedSymbol
+                        ? 'border-[#089981] bg-zinc-900'
+                        : 'border-zinc-800 bg-zinc-950 hover:border-zinc-700'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0 pr-2">
+                      {renderPairBadge(q.symbol)}
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-white leading-tight">{q.symbol}</p>
+                        <p className="text-[11px] text-zinc-400 truncate">{lang === 'ha' ? q.nameHa : q.name}</p>
+                      </div>
+                    </div>
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <p className="text-sm font-semibold text-white">{q.price.toFixed(q.decimals)}</p>
+                      <p className={`text-[11px] ${q.changePct >= 0 ? 'text-[#089981]' : 'text-[#F23645]'}`}>
+                        {q.changePct >= 0 ? '+' : ''}
+                        {q.changePct.toFixed(2)}%
+                      </p>
+                    </div>
+                  </button>
+                ))}
+                {filteredQuotes.length === 0 && (
+                  <p className="text-center text-xs text-zinc-500 py-8">
+                    {lang === 'ha' ? 'Ba a sami pair mai wannan suna ba.' : 'No pairs match your search.'}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Live Order Ticket Bottom Sheet (Market / Limit / Stop + Leverage + Margin) */}
       {showOrderSheet && (
@@ -1907,7 +1990,7 @@ export const TradingChartTab: React.FC<Props> = ({
               <div className="flex items-center justify-between text-zinc-400">
                 <span>{lang === 'ha' ? 'Ragowar Margin (Free)' : 'Free Margin'}:</span>
                 <span className="text-[#089981] font-semibold">
-                  ${(account?.freeMarginUsd ?? account?.demoEquityUsd ?? 10000).toFixed(2)}
+                  ${(account?.freeMarginUsd ?? account?.demoEquityUsd ?? 0).toFixed(2)}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2 pt-1 border-t border-zinc-900">

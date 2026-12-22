@@ -1,11 +1,17 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import {
+  computeInstrumentMarginUsd,
+  computeInstrumentPnlUsd,
+} from '../shared/instruments.ts';
 import type { WriteBatch } from 'firebase-admin/firestore';
 import {
+  clearFailedFirestoreCache,
   getAdminDb,
   getFirebaseAdminInfo,
   hasExplicitServiceAccount,
+  verifyAdminCredential,
 } from './firebaseAdmin.ts';
 
 export interface WalletTransaction {
@@ -597,6 +603,20 @@ export async function initLedgerStore(): Promise<StorageMode> {
   }
 
   try {
+    const credCheck = await verifyAdminCredential();
+    if (!credCheck.ok) {
+      const reason = credCheck.reason || 'Invalid or expired Firebase Admin credentials.';
+      clearFailedFirestoreCache(reason);
+      storageError = reason;
+      storageMode = 'local_fallback';
+      storeCache = loadLocalFallbackStore();
+      initialized = true;
+      console.warn(
+        `[LedgerStore] Firebase Admin OAuth verification failed (${reason}). Using local JSON fallback (.usy_data/ledger.json) until valid credentials are configured.`,
+      );
+      return storageMode;
+    }
+
     const db = getAdminDb();
     if (!db) {
       throw new Error(
@@ -672,14 +692,23 @@ export async function initLedgerStore(): Promise<StorageMode> {
     );
     return storageMode;
   } catch (err) {
-    const safeMsg =
+    const rawMsg =
       err instanceof Error ? err.message : 'Unable to connect to Firebase Firestore.';
+    const isUnauth = rawMsg.includes('UNAUTHENTICATED') || rawMsg.includes('invalid_grant');
+    const isDenied = rawMsg.includes('PERMISSION_DENIED');
+    const hint = isUnauth
+      ? 'Check that the Firebase service account credentials are valid and not revoked (or disable USE_ADC_FIRESTORE when running without Google ADC).'
+      : isDenied
+        ? 'The service account authenticated, but lacks roles/datastore.user IAM permission on this database (or the project is Starter Tier without IAM).'
+        : '';
+    const safeMsg = hint ? `${rawMsg} — ${hint}` : rawMsg;
+    clearFailedFirestoreCache(safeMsg);
     storageError = safeMsg;
     storageMode = 'local_fallback';
     storeCache = loadLocalFallbackStore();
     initialized = true;
-    console.error(
-      `[LedgerStore] Firestore connection failed (${safeMsg}). Falling back to local JSON store so the server stays online.`,
+    console.warn(
+      `[LedgerStore] Firestore connection failed (${safeMsg}). Using local JSON fallback (.usy_data/ledger.json) so the server stays online.`,
     );
     return storageMode;
   }
@@ -761,8 +790,12 @@ function ensurePropFirmDefaults(user: UserLedger): void {
   const size =
     user.challengeAccountSize && user.challengeAccountSize >= 1000
       ? user.challengeAccountSize
-      : 10000;
-  if (!user.challengeAccountSize) user.challengeAccountSize = size;
+      : user.isPropAccount
+        ? 10000
+        : 0;
+  if (user.challengeAccountSize === undefined || user.challengeAccountSize === null) {
+    user.challengeAccountSize = size;
+  }
   if (!user.challengePhase) user.challengePhase = 'PHASE_1';
   if (user.breachReason === undefined) user.breachReason = null;
   if (!user.dailyStartDate) user.dailyStartDate = todayUtcKey();
@@ -803,15 +836,15 @@ export function getOrCreateUserLedger(
       vipActivatedAt:
         email === 'usmanwadaalamin@gmail.com' ? new Date().toISOString() : null,
       leverage: 100,
-      challengeAccountSize: 10000,
+      challengeAccountSize: 0,
       challengePhase: 'PHASE_1',
       breachReason: null,
       dailyStartDate: today,
-      dailyStartEquityUsd: 10000,
+      dailyStartEquityUsd: 0,
       tradingDays: [],
       fundedAt: null,
-      equityCurve: [{ time: new Date().toISOString(), equity: 10000 }],
-      demoBalanceUsd: 10000,
+      equityCurve: [{ time: new Date().toISOString(), equity: 0 }],
+      demoBalanceUsd: 0,
       demoTrades: [],
       transactions: [],
       vtuOrders: [],
@@ -971,14 +1004,7 @@ export function computeRequiredMarginUsd(
   price: number,
   leverage = 100,
 ): number {
-  const safeLev = Math.max(10, leverage || 100);
-  const safePx = Math.max(0.0001, price);
-  let notionalUsd = lotSize * 100000 * safePx;
-  if (symbol === 'BTC/USD') notionalUsd = lotSize * 1 * safePx;
-  else if (symbol === 'XAU/USD') notionalUsd = lotSize * 100 * safePx;
-  else if (symbol === 'USD/JPY') notionalUsd = lotSize * 100000;
-  else if (symbol === 'USD/NGN') notionalUsd = lotSize * 10000;
-  return Number((notionalUsd / safeLev).toFixed(2));
+  return computeInstrumentMarginUsd(symbol, lotSize, price, leverage);
 }
 
 export function setAccountLeverage(uid: string, leverage: number): UserLedger {
@@ -1316,7 +1342,10 @@ export function evaluateMarketTriggers(
       floating += computeTradePnlUsd(tr.symbol, tr.side, tr.lotSize, tr.entryPrice, cur);
     }
     const equity = Number((user.demoBalanceUsd + floating).toFixed(2));
-    const accountSize = user.challengeAccountSize || 10000;
+    const accountSize = user.challengeAccountSize || 0;
+    if (!user.isPropAccount && accountSize <= 0) {
+      continue;
+    }
 
     if (user.dailyStartDate !== today) {
       user.dailyStartDate = today;
@@ -1437,6 +1466,7 @@ export function getServerCompetitionStandings(
 
   const entries = Object.values(store.users)
     .filter((u) => {
+      if (!u.isPropAccount) return false;
       if (!cleanFilter) return true;
       const pid = u.partnerId || DEFAULT_PARTNER_ID;
       return pid === cleanFilter;
@@ -1494,20 +1524,7 @@ export function computeTradePnlUsd(
   entryPrice: number,
   currentPrice: number,
 ): number {
-  const diff = side === 'BUY' ? currentPrice - entryPrice : entryPrice - currentPrice;
-  if (symbol === 'BTC/USD') {
-    return Number((diff * lotSize * 1).toFixed(2));
-  }
-  if (symbol === 'XAU/USD') {
-    return Number((diff * lotSize * 100).toFixed(2));
-  }
-  if (symbol === 'USD/JPY') {
-    return Number(((diff / currentPrice) * lotSize * 100000).toFixed(2));
-  }
-  if (symbol === 'USD/NGN') {
-    return Number(((diff / currentPrice) * lotSize * 10000).toFixed(2));
-  }
-  return Number((diff * lotSize * 100000).toFixed(2));
+  return computeInstrumentPnlUsd(symbol, side, lotSize, entryPrice, currentPrice);
 }
 
 function hashPasswordScrypt(password: string, salt: string): string {

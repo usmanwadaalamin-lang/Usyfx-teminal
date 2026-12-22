@@ -22,35 +22,48 @@ import {
   type DrawingToolType,
   FIB_LEVELS,
 } from '../lib/drawings';
+import { INSTRUMENTS } from '../../shared/instruments.ts';
 import {
+  DEFAULT_INDICATORS,
+  type IndicatorConfig,
+} from '../lib/indicatorCatalog';
+import {
+  computeADX,
+  computeAlligator,
+  computeAroon,
+  computeATRSeries,
+  computeAwesomeOscillator,
   computeBollingerBands,
+  computeCCI,
+  computeDonchianChannels,
   computeEMA,
+  computeEnvelopes,
+  computeHMA,
+  computeIchimoku,
+  computeKeltnerChannels,
   computeMACDSeries,
+  computeMFI,
+  computeMomentum,
+  computeOBV,
+  computeParabolicSAR,
+  computePivotPoints,
+  computeROC,
   computeRSISeries,
   computeSMA,
+  computeStochastic,
+  computeSupertrend,
   computeTickVolume,
+  computeTRIX,
   computeVWAP,
+  computeWilliamsR,
+  computeWMA,
   getPipUnit,
 } from '../lib/technicals';
-import { CandlePoint, DemoTradeItem } from '../types';
+import type { CandlePoint, DemoTradeItem } from '../types';
+
+export { DEFAULT_INDICATORS, type IndicatorConfig };
 
 export type ChartTypeMode = 'candles' | 'hollow' | 'bars' | 'line' | 'area';
-
-export interface IndicatorConfig {
-  ema20: boolean;
-  ema50: boolean;
-  ema200: boolean;
-  sma20: boolean;
-  sma50: boolean;
-  bb: boolean;
-  vwap: boolean;
-  rsi: boolean;
-  macd: boolean;
-  volume: boolean;
-  showGrid: boolean;
-  killzones: boolean;
-  dayBreaks: boolean;
-}
 
 export interface PriceAlertItem {
   id: string;
@@ -99,14 +112,9 @@ interface Props {
   heightClass?: string;
 }
 
-const TV_SYMBOL_MAP: Record<string, string> = {
-  'EUR/USD': 'FX:EURUSD',
-  'GBP/USD': 'FX:GBPUSD',
-  'USD/JPY': 'FX:USDJPY',
-  'XAU/USD': 'OANDA:XAUUSD',
-  'BTC/USD': 'BINANCE:BTCUSDT',
-  'USD/NGN': 'FX_IDC:USDNGN',
-};
+const TV_SYMBOL_MAP: Record<string, string> = Object.fromEntries(
+  INSTRUMENTS.map((item) => [item.symbol, item.tvTicker]),
+);
 
 const TV_INTERVAL_MAP: Record<string, string> = {
   '1m': '1',
@@ -124,22 +132,6 @@ const TF_STEP_MAP: Record<string, number> = {
   '1H': 3600,
   '4H': 14400,
   '1D': 86400,
-};
-
-export const DEFAULT_INDICATORS: IndicatorConfig = {
-  ema20: false,
-  ema50: false,
-  ema200: false,
-  sma20: false,
-  sma50: false,
-  bb: false,
-  vwap: false,
-  rsi: false,
-  macd: false,
-  volume: false,
-  showGrid: true,
-  killzones: false,
-  dayBreaks: false,
 };
 
 function computeEstPnlUsd(
@@ -195,20 +187,10 @@ export const CandleChart: React.FC<Props> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick' | 'Bar' | 'Line' | 'Area'> | null>(null);
-  const ema20Ref = useRef<ISeriesApi<'Line'> | null>(null);
-  const ema50Ref = useRef<ISeriesApi<'Line'> | null>(null);
-  const ema200Ref = useRef<ISeriesApi<'Line'> | null>(null);
-  const sma20Ref = useRef<ISeriesApi<'Line'> | null>(null);
-  const sma50Ref = useRef<ISeriesApi<'Line'> | null>(null);
-  const bbUpperRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const bbMidRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const bbLowerRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const vwapRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const extraOverlaySeriesRef = useRef<Array<ISeriesApi<'Line' | 'Histogram'>>>([]);
+  const pivotLinesRef = useRef<IPriceLine[]>([]);
+  const oscSeriesMapRef = useRef<Record<string, Array<ISeriesApi<'Line' | 'Histogram'>>>>({});
   const volumeRef = useRef<ISeriesApi<'Histogram'> | null>(null);
-  const rsiRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const macdLineRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const macdSignalRef = useRef<ISeriesApi<'Line'> | null>(null);
-  const macdHistRef = useRef<ISeriesApi<'Histogram'> | null>(null);
 
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const bidLineRef = useRef<IPriceLine | null>(null);
@@ -388,12 +370,41 @@ export const CandleChart: React.FC<Props> = ({
     const formatWatTime = (ts: Time) => {
       if (typeof ts !== 'number') return '';
       const d = new Date(ts * 1000);
-      return d.toLocaleTimeString('en-GB', {
+      return d.toLocaleString('en-GB', {
+        timeZone: 'Africa/Lagos',
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+    };
+    const formatAxisTick = (ts: Time) => {
+      if (typeof ts !== 'number') return '';
+      const d = new Date(ts * 1000);
+      if (timeframe === '1D') {
+        return d.toLocaleDateString('en-GB', {
+          timeZone: 'Africa/Lagos',
+          day: '2-digit',
+          month: 'short',
+        });
+      }
+      const nowDay = new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Lagos' });
+      const barDay = d.toLocaleDateString('en-GB', { timeZone: 'Africa/Lagos' });
+      const timeStr = d.toLocaleTimeString('en-GB', {
         timeZone: 'Africa/Lagos',
         hour: '2-digit',
         minute: '2-digit',
         hour12: false,
       });
+      if (barDay !== nowDay && (timeStr === '00:00' || timeframe === '4H' || timeframe === '1H')) {
+        return d.toLocaleDateString('en-GB', {
+          timeZone: 'Africa/Lagos',
+          day: '2-digit',
+          month: 'short',
+        });
+      }
+      return timeStr;
     };
 
     const gridColor = indicators.showGrid ? 'rgba(255, 255, 255, 0.055)' : 'rgba(0, 0, 0, 0)';
@@ -429,9 +440,11 @@ export const CandleChart: React.FC<Props> = ({
         secondsVisible: false,
         rightOffset: 6,
         barSpacing: 7,
-        minBarSpacing: 2,
+        minBarSpacing: 1,
+        fixLeftEdge: true,
+        rightBarStaysOnScroll: true,
         shiftVisibleRangeOnNewBar: true,
-        tickMarkFormatter: (ts: Time) => formatWatTime(ts),
+        tickMarkFormatter: (ts: Time) => formatAxisTick(ts),
       },
       crosshair: {
         vertLine: { color: 'rgba(148, 163, 184, 0.45)', style: LineStyle.Dashed },
@@ -531,60 +544,6 @@ export const CandleChart: React.FC<Props> = ({
       });
     }
 
-    const overlayOpts = {
-      lineWidth: 1 as const,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    };
-
-    const ema20Series = chart.addSeries(LineSeries, {
-      color: 'rgba(245, 158, 11, 0.9)',
-      ...overlayOpts,
-    });
-    const ema50Series = chart.addSeries(LineSeries, {
-      color: 'rgba(56, 189, 248, 0.9)',
-      ...overlayOpts,
-    });
-    const ema200Series = chart.addSeries(LineSeries, {
-      color: 'rgba(236, 72, 153, 0.9)',
-      lineWidth: 2,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    });
-    const sma20Series = chart.addSeries(LineSeries, {
-      color: 'rgba(168, 85, 247, 0.9)',
-      ...overlayOpts,
-    });
-    const sma50Series = chart.addSeries(LineSeries, {
-      color: 'rgba(20, 184, 166, 0.9)',
-      ...overlayOpts,
-    });
-    const bbUpperSeries = chart.addSeries(LineSeries, {
-      color: 'rgba(41, 98, 255, 0.65)',
-      lineStyle: LineStyle.Dashed,
-      ...overlayOpts,
-    });
-    const bbMidSeries = chart.addSeries(LineSeries, {
-      color: 'rgba(148, 163, 184, 0.45)',
-      lineStyle: LineStyle.Dotted,
-      ...overlayOpts,
-    });
-    const bbLowerSeries = chart.addSeries(LineSeries, {
-      color: 'rgba(41, 98, 255, 0.65)',
-      lineStyle: LineStyle.Dashed,
-      ...overlayOpts,
-    });
-    const vwapSeries = chart.addSeries(LineSeries, {
-      color: 'rgba(251, 146, 60, 0.95)',
-      lineWidth: 1,
-      lineStyle: LineStyle.Solid,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    });
-
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: 'vol',
@@ -595,107 +554,170 @@ export const CandleChart: React.FC<Props> = ({
       scaleMargins: { top: 0.78, bottom: 0 },
     });
 
-    // Optional Native Sub-Panes (TradingView-style RSI & MACD)
+    // Dynamic Sub-Panes for ALL Oscillators
     let nextPaneIdx = 1;
-    let rsiSeries: ISeriesApi<'Line'> | null = null;
-    if (indicators.rsi) {
-      const rsiPaneIdx = nextPaneIdx++;
-      rsiSeries = chart.addSeries(
+    const oscMap: Record<string, Array<ISeriesApi<'Line' | 'Histogram'>>> = {};
+    const addOscLine = (
+      paneIdx: number,
+      color: string,
+      opts?: { lineWidth?: 1 | 2; lastValue?: boolean; precision?: number; minVal?: number; maxVal?: number; lines?: Array<{ p: number; c: string; t: string; dashed?: boolean }> },
+    ) => {
+      const prec = opts?.precision ?? 1;
+      const s = chart.addSeries(
         LineSeries,
         {
-          color: '#A855F7',
-          lineWidth: 2,
+          color,
+          lineWidth: opts?.lineWidth ?? 1,
           priceLineVisible: false,
-          lastValueVisible: true,
-          priceFormat: { type: 'price', precision: 1, minMove: 0.1 },
-          autoscaleInfoProvider: () => ({
-            priceRange: { minValue: 10, maxValue: 90 },
-          }),
+          lastValueVisible: opts?.lastValue ?? true,
+          priceFormat: { type: 'price', precision: prec, minMove: Math.pow(10, -prec) },
+          ...(opts?.minVal !== undefined && opts?.maxVal !== undefined
+            ? { autoscaleInfoProvider: () => ({ priceRange: { minValue: opts.minVal!, maxValue: opts.maxVal! } }) }
+            : {}),
         },
-        rsiPaneIdx,
+        paneIdx,
       );
-      rsiSeries.createPriceLine({
-        price: 70,
-        color: 'rgba(242, 54, 69, 0.55)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: '70',
-      });
-      rsiSeries.createPriceLine({
-        price: 50,
-        color: 'rgba(148, 163, 184, 0.3)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: false,
-        title: '',
-      });
-      rsiSeries.createPriceLine({
-        price: 30,
-        color: 'rgba(8, 153, 129, 0.55)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: '30',
-      });
-    }
+      for (const ln of opts?.lines || []) {
+        s.createPriceLine({
+          price: ln.p,
+          color: ln.c,
+          lineWidth: 1,
+          lineStyle: ln.dashed === false ? LineStyle.Dotted : LineStyle.Dashed,
+          axisLabelVisible: Boolean(ln.t),
+          title: ln.t,
+        });
+      }
+      return s;
+    };
 
-    let macdLine: ISeriesApi<'Line'> | null = null;
-    let macdSig: ISeriesApi<'Line'> | null = null;
-    let macdHist: ISeriesApi<'Histogram'> | null = null;
+    if (indicators.rsi) {
+      oscMap.rsi = [
+        addOscLine(nextPaneIdx++, '#A855F7', {
+          lineWidth: 2,
+          minVal: 10,
+          maxVal: 90,
+          lines: [
+            { p: 70, c: 'rgba(242,54,69,0.55)', t: '70' },
+            { p: 50, c: 'rgba(148,163,184,0.3)', t: '', dashed: false },
+            { p: 30, c: 'rgba(8,153,129,0.55)', t: '30' },
+          ],
+        }),
+      ];
+    }
     if (indicators.macd) {
-      const macdPaneIdx = nextPaneIdx++;
-      macdHist = chart.addSeries(
-        HistogramSeries,
-        {
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceFormat: { type: 'price', precision: decimals + 1, minMove: Math.pow(10, -(decimals + 1)) },
-        },
-        macdPaneIdx,
-      );
-      macdLine = chart.addSeries(
-        LineSeries,
-        {
-          color: '#2962FF',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: true,
-          priceFormat: { type: 'price', precision: decimals + 1, minMove: Math.pow(10, -(decimals + 1)) },
-        },
-        macdPaneIdx,
-      );
-      macdSig = chart.addSeries(
-        LineSeries,
-        {
-          color: '#F59E0B',
-          lineWidth: 1,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          priceFormat: { type: 'price', precision: decimals + 1, minMove: Math.pow(10, -(decimals + 1)) },
-        },
-        macdPaneIdx,
-      );
-      macdLine.createPriceLine({
-        price: 0,
-        color: 'rgba(148, 163, 184, 0.3)',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dotted,
-        axisLabelVisible: false,
-        title: '',
-      });
+      const idx = nextPaneIdx++;
+      const prec = Math.min(6, decimals + 1);
+      const hist = chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: false, priceFormat: { type: 'price', precision: prec, minMove: Math.pow(10, -prec) } }, idx);
+      const mLine = addOscLine(idx, '#2962FF', { precision: prec, lines: [{ p: 0, c: 'rgba(148,163,184,0.3)', t: '', dashed: false }] });
+      const sLine = addOscLine(idx, '#F59E0B', { lastValue: false, precision: prec });
+      oscMap.macd = [hist, mLine, sLine];
+    }
+    if (indicators.stoch) {
+      const idx = nextPaneIdx++;
+      oscMap.stoch = [
+        addOscLine(idx, '#38BDF8', {
+          lineWidth: 2,
+          minVal: 0,
+          maxVal: 100,
+          lines: [
+            { p: 80, c: 'rgba(242,54,69,0.55)', t: '80' },
+            { p: 20, c: 'rgba(8,153,129,0.55)', t: '20' },
+          ],
+        }),
+        addOscLine(idx, '#F59E0B', { lastValue: false }),
+      ];
+    }
+    if (indicators.cci) {
+      oscMap.cci = [
+        addOscLine(nextPaneIdx++, '#F59E0B', {
+          lineWidth: 2,
+          lines: [
+            { p: 100, c: 'rgba(242,54,69,0.55)', t: '+100' },
+            { p: 0, c: 'rgba(148,163,184,0.3)', t: '', dashed: false },
+            { p: -100, c: 'rgba(8,153,129,0.55)', t: '-100' },
+          ],
+        }),
+      ];
+    }
+    if (indicators.adx) {
+      const idx = nextPaneIdx++;
+      oscMap.adx = [
+        addOscLine(idx, '#FFFFFF', { lineWidth: 2, minVal: 0, maxVal: 65, lines: [{ p: 25, c: 'rgba(148,163,184,0.5)', t: '25' }] }),
+        addOscLine(idx, '#00B578', { lastValue: false }),
+        addOscLine(idx, '#E8532A', { lastValue: false }),
+      ];
+    }
+    if (indicators.atr) {
+      oscMap.atr = [addOscLine(nextPaneIdx++, '#FB923C', { lineWidth: 2, precision: Math.min(6, decimals + 1) })];
+    }
+    if (indicators.williamsR) {
+      oscMap.williamsR = [
+        addOscLine(nextPaneIdx++, '#F472B6', {
+          lineWidth: 2,
+          minVal: -100,
+          maxVal: 0,
+          lines: [
+            { p: -20, c: 'rgba(242,54,69,0.55)', t: '-20' },
+            { p: -80, c: 'rgba(8,153,129,0.55)', t: '-80' },
+          ],
+        }),
+      ];
+    }
+    if (indicators.mfi) {
+      oscMap.mfi = [
+        addOscLine(nextPaneIdx++, '#2DD4BF', {
+          lineWidth: 2,
+          minVal: 0,
+          maxVal: 100,
+          lines: [
+            { p: 80, c: 'rgba(242,54,69,0.55)', t: '80' },
+            { p: 20, c: 'rgba(8,153,129,0.55)', t: '20' },
+          ],
+        }),
+      ];
+    }
+    if (indicators.roc) {
+      oscMap.roc = [addOscLine(nextPaneIdx++, '#84CC16', { lineWidth: 2, precision: 3, lines: [{ p: 0, c: 'rgba(148,163,184,0.35)', t: '0', dashed: false }] })];
+    }
+    if (indicators.ao) {
+      const idx = nextPaneIdx++;
+      const prec = Math.min(6, decimals + 1);
+      const aoHist = chart.addSeries(HistogramSeries, { priceLineVisible: false, lastValueVisible: true, priceFormat: { type: 'price', precision: prec, minMove: Math.pow(10, -prec) } }, idx);
+      aoHist.createPriceLine({ price: 0, color: 'rgba(148,163,184,0.35)', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: false, title: '' });
+      oscMap.ao = [aoHist];
+    }
+    if (indicators.obv) {
+      oscMap.obv = [addOscLine(nextPaneIdx++, '#22D3EE', { lineWidth: 2, precision: 0 })];
+    }
+    if (indicators.momentum) {
+      oscMap.momentum = [addOscLine(nextPaneIdx++, '#FACC15', { lineWidth: 2, precision: 2, lines: [{ p: 100, c: 'rgba(148,163,184,0.35)', t: '100', dashed: false }] })];
+    }
+    if (indicators.trix) {
+      oscMap.trix = [addOscLine(nextPaneIdx++, '#FB7185', { lineWidth: 2, precision: 4, lines: [{ p: 0, c: 'rgba(148,163,184,0.35)', t: '0', dashed: false }] })];
+    }
+    if (indicators.aroon) {
+      const idx = nextPaneIdx++;
+      oscMap.aroon = [
+        addOscLine(idx, '#00B578', { lineWidth: 2, minVal: 0, maxVal: 100, lines: [{ p: 70, c: 'rgba(148,163,184,0.3)', t: '70', dashed: false }] }),
+        addOscLine(idx, '#E8532A', { lastValue: true }),
+      ];
     }
 
     // Balance pane heights like TradingView
     try {
       const panes = chart.panes();
-      if (panes.length === 2) {
+      const extra = panes.length - 1;
+      if (extra === 1) {
         panes[0].setStretchFactor(0.72);
         panes[1].setStretchFactor(0.28);
-      } else if (panes.length >= 3) {
+      } else if (extra === 2) {
         panes[0].setStretchFactor(0.56);
         panes[1].setStretchFactor(0.22);
         panes[2].setStretchFactor(0.22);
+      } else if (extra >= 3) {
+        panes[0].setStretchFactor(0.45);
+        const each = 0.55 / extra;
+        for (let i = 1; i < panes.length; i++) panes[i].setStretchFactor(each);
       }
     } catch {
       // safe fallback
@@ -765,20 +787,10 @@ export const CandleChart: React.FC<Props> = ({
 
     chartRef.current = chart;
     seriesRef.current = mainSeries;
-    ema20Ref.current = ema20Series;
-    ema50Ref.current = ema50Series;
-    ema200Ref.current = ema200Series;
-    sma20Ref.current = sma20Series;
-    sma50Ref.current = sma50Series;
-    bbUpperRef.current = bbUpperSeries;
-    bbMidRef.current = bbMidSeries;
-    bbLowerRef.current = bbLowerSeries;
-    vwapRef.current = vwapSeries;
     volumeRef.current = volumeSeries;
-    rsiRef.current = rsiSeries;
-    macdLineRef.current = macdLine;
-    macdSignalRef.current = macdSig;
-    macdHistRef.current = macdHist;
+    oscSeriesMapRef.current = oscMap;
+    extraOverlaySeriesRef.current = [];
+    pivotLinesRef.current = [];
     fittedViewKeyRef.current = '';
 
     const resizeObserver = new ResizeObserver((entries) => {
@@ -799,34 +811,37 @@ export const CandleChart: React.FC<Props> = ({
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       priceLinesRef.current = [];
+      pivotLinesRef.current = [];
+      extraOverlaySeriesRef.current = [];
+      oscSeriesMapRef.current = {};
       bidLineRef.current = null;
       askLineRef.current = null;
-      ema20Ref.current = null;
-      ema50Ref.current = null;
-      ema200Ref.current = null;
-      sma20Ref.current = null;
-      sma50Ref.current = null;
-      bbUpperRef.current = null;
-      bbMidRef.current = null;
-      bbLowerRef.current = null;
-      vwapRef.current = null;
       volumeRef.current = null;
-      rsiRef.current = null;
-      macdLineRef.current = null;
-      macdSignalRef.current = null;
-      macdHistRef.current = null;
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
     };
   }, [
     mode,
+    timeframe,
     decimals,
     chartType,
     indicators.showGrid,
+    indicators.volume,
     indicators.rsi,
     indicators.macd,
-    indicators.volume,
+    indicators.stoch,
+    indicators.cci,
+    indicators.adx,
+    indicators.atr,
+    indicators.williamsR,
+    indicators.mfi,
+    indicators.roc,
+    indicators.ao,
+    indicators.obv,
+    indicators.momentum,
+    indicators.trix,
+    indicators.aroon,
     updatePaneDimensions,
     bumpOverlay,
   ]);
@@ -844,15 +859,13 @@ export const CandleChart: React.FC<Props> = ({
         dedup.set(c.time, c);
       }
     }
-    // Preserve newer live-ticked candles during periodic 30s background refreshes
+    // Preserve existing historical & live candles during periodic background refreshes
     if (isSameView && sortedCandlesRef.current.length > 0) {
       for (const liveC of sortedCandlesRef.current) {
         const existing = dedup.get(liveC.time);
         if (!existing) {
-          const lastHist = candles[candles.length - 1];
-          if (lastHist && liveC.time > lastHist.time) {
-            dedup.set(liveC.time, liveC);
-          }
+          // Never drop already-loaded historical candles if an upstream refresh returns fewer bars
+          dedup.set(liveC.time, liveC);
         } else {
           dedup.set(liveC.time, {
             time: liveC.time,
@@ -896,56 +909,115 @@ export const CandleChart: React.FC<Props> = ({
       );
     }
 
-    const useEma20 = showEma && indicators.ema20;
-    const useEma50 = showEma && indicators.ema50;
-    ema20Ref.current?.setData(
-      useEma20
-        ? computeEMA(sorted, 20).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : [],
-    );
-    ema50Ref.current?.setData(
-      useEma50
-        ? computeEMA(sorted, 50).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : [],
-    );
-    ema200Ref.current?.setData(
-      indicators.ema200
-        ? computeEMA(sorted, 200).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : [],
-    );
-    sma20Ref.current?.setData(
-      indicators.sma20
-        ? computeSMA(sorted, 20).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : [],
-    );
-    sma50Ref.current?.setData(
-      indicators.sma50
-        ? computeSMA(sorted, 50).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : [],
-    );
-
-    if (indicators.bb) {
-      const bands = computeBollingerBands(sorted, 20, 2);
-      bbUpperRef.current?.setData(
-        bands.map((b) => ({ time: b.time as UTCTimestamp, value: b.upper })),
-      );
-      bbMidRef.current?.setData(
-        bands.map((b) => ({ time: b.time as UTCTimestamp, value: b.middle })),
-      );
-      bbLowerRef.current?.setData(
-        bands.map((b) => ({ time: b.time as UTCTimestamp, value: b.lower })),
-      );
-    } else {
-      bbUpperRef.current?.setData([]);
-      bbMidRef.current?.setData([]);
-      bbLowerRef.current?.setData([]);
+    const chart = chartRef.current;
+    const mainSeries = seriesRef.current;
+    if (chart) {
+      for (const s of extraOverlaySeriesRef.current) {
+        try { chart.removeSeries(s); } catch { /* ignore */ }
+      }
+      extraOverlaySeriesRef.current = [];
+    }
+    if (mainSeries) {
+      for (const pl of pivotLinesRef.current) {
+        try { mainSeries.removePriceLine(pl); } catch { /* ignore */ }
+      }
+      pivotLinesRef.current = [];
     }
 
-    vwapRef.current?.setData(
-      indicators.vwap
-        ? computeVWAP(sorted).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : [],
-    );
+    const addOverlayLine = (
+      data: Array<{ time: number; value: number; color?: string }>,
+      color: string,
+      opts?: { lineWidth?: 1 | 2; lineStyle?: LineStyle },
+    ) => {
+      if (!chart || data.length === 0) return;
+      const s = chart.addSeries(LineSeries, {
+        color,
+        lineWidth: opts?.lineWidth ?? 1,
+        lineStyle: opts?.lineStyle ?? LineStyle.Solid,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+      s.setData(data.map((p) => ({ time: p.time as UTCTimestamp, value: p.value, ...(p.color ? { color: p.color } : {}) })));
+      extraOverlaySeriesRef.current.push(s);
+    };
+
+    if (indicators.ema9) addOverlayLine(computeEMA(sorted, 9), '#FDE047');
+    if (showEma && indicators.ema20) addOverlayLine(computeEMA(sorted, 20), '#F59E0B');
+    if (showEma && indicators.ema50) addOverlayLine(computeEMA(sorted, 50), '#38BDF8');
+    if (indicators.ema100) addOverlayLine(computeEMA(sorted, 100), '#818CF8');
+    if (indicators.ema200) addOverlayLine(computeEMA(sorted, 200), '#EC4899', { lineWidth: 2 });
+    if (indicators.sma20) addOverlayLine(computeSMA(sorted, 20), '#A855F7');
+    if (indicators.sma50) addOverlayLine(computeSMA(sorted, 50), '#14B8A6');
+    if (indicators.sma200) addOverlayLine(computeSMA(sorted, 200), '#FB7185', { lineWidth: 2 });
+    if (indicators.wma20) addOverlayLine(computeWMA(sorted, 20), '#A3E635');
+    if (indicators.hma20) addOverlayLine(computeHMA(sorted, 20), '#67E8F9', { lineWidth: 2 });
+    if (indicators.vwap) addOverlayLine(computeVWAP(sorted), '#FB923C');
+    if (indicators.supertrend) {
+      addOverlayLine(computeSupertrend(sorted, 10, 3), '#00B578', { lineWidth: 2 });
+    }
+    if (indicators.psar) {
+      addOverlayLine(computeParabolicSAR(sorted), '#FCD34D', { lineStyle: LineStyle.SparseDotted, lineWidth: 2 });
+    }
+    if (indicators.alligator) {
+      const alg = computeAlligator(sorted);
+      addOverlayLine(alg.jaw, '#2962FF');
+      addOverlayLine(alg.teeth, '#E8532A');
+      addOverlayLine(alg.lips, '#00B578');
+    }
+    if (indicators.ichimoku) {
+      const ich = computeIchimoku(sorted);
+      addOverlayLine(ich.tenkan, '#38BDF8');
+      addOverlayLine(ich.kijun, '#F43F5E');
+      addOverlayLine(ich.senkouA, 'rgba(0,181,120,0.65)', { lineStyle: LineStyle.Dashed });
+      addOverlayLine(ich.senkouB, 'rgba(232,83,42,0.65)', { lineStyle: LineStyle.Dashed });
+    }
+    if (indicators.bb) {
+      const b = computeBollingerBands(sorted, 20, 2);
+      addOverlayLine(b.map((x) => ({ time: x.time, value: x.upper })), 'rgba(41,98,255,0.75)', { lineStyle: LineStyle.Dashed });
+      addOverlayLine(b.map((x) => ({ time: x.time, value: x.middle })), 'rgba(148,163,184,0.5)', { lineStyle: LineStyle.Dotted });
+      addOverlayLine(b.map((x) => ({ time: x.time, value: x.lower })), 'rgba(41,98,255,0.75)', { lineStyle: LineStyle.Dashed });
+    }
+    if (indicators.keltner) {
+      const k = computeKeltnerChannels(sorted, 20, 1.5);
+      addOverlayLine(k.map((x) => ({ time: x.time, value: x.upper })), 'rgba(6,182,212,0.75)', { lineStyle: LineStyle.Dashed });
+      addOverlayLine(k.map((x) => ({ time: x.time, value: x.middle })), 'rgba(6,182,212,0.45)', { lineStyle: LineStyle.Dotted });
+      addOverlayLine(k.map((x) => ({ time: x.time, value: x.lower })), 'rgba(6,182,212,0.75)', { lineStyle: LineStyle.Dashed });
+    }
+    if (indicators.donchian) {
+      const d = computeDonchianChannels(sorted, 20);
+      addOverlayLine(d.map((x) => ({ time: x.time, value: x.upper })), 'rgba(165,180,252,0.75)');
+      addOverlayLine(d.map((x) => ({ time: x.time, value: x.lower })), 'rgba(165,180,252,0.75)');
+    }
+    if (indicators.envelopes) {
+      const env = computeEnvelopes(sorted, 20, 0.003);
+      addOverlayLine(env.map((x) => ({ time: x.time, value: x.upper })), 'rgba(232,121,249,0.7)', { lineStyle: LineStyle.Dotted });
+      addOverlayLine(env.map((x) => ({ time: x.time, value: x.lower })), 'rgba(232,121,249,0.7)', { lineStyle: LineStyle.Dotted });
+    }
+    if (indicators.pivots && mainSeries) {
+      const pv = computePivotPoints(sorted);
+      if (pv) {
+        const defs: Array<[number, string, string]> = [
+          [pv.r2, 'rgba(242,54,69,0.55)', 'R2'],
+          [pv.r1, 'rgba(242,54,69,0.75)', 'R1'],
+          [pv.p, 'rgba(250,204,21,0.8)', 'P'],
+          [pv.s1, 'rgba(0,181,120,0.75)', 'S1'],
+          [pv.s2, 'rgba(0,181,120,0.55)', 'S2'],
+        ];
+        for (const [price, color, title] of defs) {
+          pivotLinesRef.current.push(
+            mainSeries.createPriceLine({
+              price,
+              color,
+              lineWidth: 1,
+              lineStyle: LineStyle.Dotted,
+              axisLabelVisible: true,
+              title,
+            }),
+          );
+        }
+      }
+    }
 
     volumeRef.current?.setData(
       indicators.volume
@@ -957,28 +1029,58 @@ export const CandleChart: React.FC<Props> = ({
         : [],
     );
 
-    if (rsiRef.current) {
-      const rsiArr = computeRSISeries(sorted, 14);
-      rsiRef.current.setData(
-        rsiArr.map((p) => ({ time: p.time as UTCTimestamp, value: p.value })),
-      );
+    const oscMap = oscSeriesMapRef.current;
+    if (oscMap.rsi?.[0]) {
+      oscMap.rsi[0].setData(computeRSISeries(sorted, 14).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
     }
-
-    if (macdLineRef.current && macdSignalRef.current && macdHistRef.current) {
-      const macdArr = computeMACDSeries(sorted, 12, 26, 9);
-      macdLineRef.current.setData(
-        macdArr.map((m) => ({ time: m.time as UTCTimestamp, value: m.macd })),
-      );
-      macdSignalRef.current.setData(
-        macdArr.map((m) => ({ time: m.time as UTCTimestamp, value: m.signal })),
-      );
-      macdHistRef.current.setData(
-        macdArr.map((m) => ({
-          time: m.time as UTCTimestamp,
-          value: m.histogram,
-          color: m.histogram >= 0 ? 'rgba(8, 153, 129, 0.65)' : 'rgba(242, 54, 69, 0.65)',
-        })),
-      );
+    if (oscMap.macd?.length === 3) {
+      const m = computeMACDSeries(sorted, 12, 26, 9);
+      oscMap.macd[0].setData(m.map((x) => ({ time: x.time as UTCTimestamp, value: x.histogram, color: x.histogram >= 0 ? 'rgba(8,153,129,0.65)' : 'rgba(242,54,69,0.65)' })));
+      oscMap.macd[1].setData(m.map((x) => ({ time: x.time as UTCTimestamp, value: x.macd })));
+      oscMap.macd[2].setData(m.map((x) => ({ time: x.time as UTCTimestamp, value: x.signal })));
+    }
+    if (oscMap.stoch?.length === 2) {
+      const st = computeStochastic(sorted, 14, 3);
+      oscMap.stoch[0].setData(st.map((x) => ({ time: x.time as UTCTimestamp, value: x.k })));
+      oscMap.stoch[1].setData(st.map((x) => ({ time: x.time as UTCTimestamp, value: x.d })));
+    }
+    if (oscMap.cci?.[0]) {
+      oscMap.cci[0].setData(computeCCI(sorted, 20).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.adx?.length === 3) {
+      const ax = computeADX(sorted, 14);
+      oscMap.adx[0].setData(ax.map((x) => ({ time: x.time as UTCTimestamp, value: x.adx })));
+      oscMap.adx[1].setData(ax.map((x) => ({ time: x.time as UTCTimestamp, value: x.plusDI })));
+      oscMap.adx[2].setData(ax.map((x) => ({ time: x.time as UTCTimestamp, value: x.minusDI })));
+    }
+    if (oscMap.atr?.[0]) {
+      oscMap.atr[0].setData(computeATRSeries(sorted, 14).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.williamsR?.[0]) {
+      oscMap.williamsR[0].setData(computeWilliamsR(sorted, 14).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.mfi?.[0]) {
+      oscMap.mfi[0].setData(computeMFI(sorted, 14).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.roc?.[0]) {
+      oscMap.roc[0].setData(computeROC(sorted, 12).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.ao?.[0]) {
+      oscMap.ao[0].setData(computeAwesomeOscillator(sorted).map((p) => ({ time: p.time as UTCTimestamp, value: p.value, color: p.color })));
+    }
+    if (oscMap.obv?.[0]) {
+      oscMap.obv[0].setData(computeOBV(sorted).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.momentum?.[0]) {
+      oscMap.momentum[0].setData(computeMomentum(sorted, 10).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.trix?.[0]) {
+      oscMap.trix[0].setData(computeTRIX(sorted, 15).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })));
+    }
+    if (oscMap.aroon?.length === 2) {
+      const ar = computeAroon(sorted, 14);
+      oscMap.aroon[0].setData(ar.map((x) => ({ time: x.time as UTCTimestamp, value: x.up })));
+      oscMap.aroon[1].setData(ar.map((x) => ({ time: x.time as UTCTimestamp, value: x.down })));
     }
 
     if (!isSameView) {

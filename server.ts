@@ -40,12 +40,10 @@ import {
   normalizeCustomLoginId,
   recordTradeMirrorEvent,
   refreshIssuedAccountFromFirestore,
-  resetDemoAccount,
   rotatePropFirmPartnerSecret,
   setAccountLeverage,
   setIssuedPropFirmAccountMirrored,
   setPropFirmPartnerStatus,
-  startPropFirmChallenge,
   updateIssuedPropFirmAccountStatus,
   verifyPropFirmCredentials,
 } from './server/ledgerStore.ts';
@@ -299,6 +297,17 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   }
 }
 
+function requirePropAccount(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.user?.isPropAccount) {
+    res.status(403).json({
+      error: 'A purchased Prop Firm account is required to trade. Please log in with your Login ID and Password.',
+      code: 'PROP_ACCOUNT_REQUIRED',
+    });
+    return;
+  }
+  next();
+}
+
 async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization || '';
   const match = header.match(/^Bearer\s+(.+)$/i);
@@ -388,6 +397,40 @@ async function startServer() {
   app.get('/api/account/summary', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const user = req.user!;
+      const isAdminCaller = !user.isPropAccount && user.email.toLowerCase() === ADMIN_EMAIL;
+      if (!user.isPropAccount && !isAdminCaller) {
+        res.status(403).json({
+          error: 'A purchased Prop Firm account is required. Please log in with your Login ID and Password.',
+          code: 'PROP_ACCOUNT_REQUIRED',
+        });
+        return;
+      }
+      if (isAdminCaller) {
+        res.json({
+          uid: user.uid,
+          displayName: user.name || 'Admin',
+          loginId: null,
+          competitionName: null,
+          partnerName: null,
+          isPropAccount: false,
+          walletBalanceNgn: 0,
+          isVIP: true,
+          vipPriceNgn: 0,
+          leverage: 100,
+          demoBalanceUsd: 0,
+          demoEquityUsd: 0,
+          usedMarginUsd: 0,
+          freeMarginUsd: 0,
+          marginLevelPct: null,
+          propFirm: null,
+          openTrades: [],
+          pendingOrders: [],
+          closedTrades: [],
+          transactions: [],
+          vtuOrders: [],
+        });
+        return;
+      }
       if (user.isPropAccount && user.loginId) {
         try {
           await refreshIssuedAccountFromFirestore(user.loginId);
@@ -466,8 +509,8 @@ async function startServer() {
     }
   });
 
-  // Server-Validated Market & Pending Orders with Margin Verification
-  app.post('/api/demo/trade', requireAuth, async (req: AuthedRequest, res) => {
+  // Server-Validated Market & Pending Orders with Margin Verification (Purchased Prop Accounts Only)
+  app.post('/api/demo/trade', requireAuth, requirePropAccount, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { symbol, side, lotSize, stopLoss, takeProfit, orderType, targetPrice } = req.body as {
       symbol?: string;
@@ -613,7 +656,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/demo/modify', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/demo/modify', requireAuth, requirePropAccount, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { tradeId, stopLoss, takeProfit } = req.body as {
       tradeId?: string;
@@ -697,7 +740,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/demo/cancel', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/demo/cancel', requireAuth, requirePropAccount, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { tradeId } = req.body as { tradeId?: string };
     if (!tradeId || typeof tradeId !== 'string') {
@@ -736,7 +779,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/account/leverage', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/account/leverage', requireAuth, requirePropAccount, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { leverage } = req.body as { leverage?: number };
     const updated = setAccountLeverage(user.uid, Number(leverage));
@@ -749,7 +792,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/demo/close', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/demo/close', requireAuth, requirePropAccount, async (req: AuthedRequest, res) => {
     const user = req.user!;
     const { tradeId } = req.body as { tradeId?: string };
     if (!tradeId || typeof tradeId !== 'string') {
@@ -843,47 +886,18 @@ async function startServer() {
     }
   });
 
-  app.post('/api/demo/reset', requireAuth, async (req: AuthedRequest, res) => {
-    const user = req.user!;
-    if (user.isPropAccount) {
-      res.status(403).json({
-        error: 'Purchased competition accounts cannot be self-reset. Contact admin for assistance.',
-      });
-      return;
-    }
-    const ledger = resetDemoAccount(user.uid);
-    try {
-      await flushLedgerWrites();
-      res.json({
-        demoBalanceUsd: ledger.demoBalanceUsd,
-        propFirm: getPropFirmStatus(ledger, ledger.demoBalanceUsd),
-      });
-    } catch (err) {
-      console.error('Failed to persist demo reset:', err);
-      res.status(503).json({ error: 'Unable to save reset to database.' });
-    }
+  app.post('/api/demo/reset', requireAuth, (_req: AuthedRequest, res) => {
+    res.status(403).json({
+      error: 'Free demo resets are disabled. Purchase a Prop Firm account to trade.',
+      code: 'PROP_ACCOUNT_REQUIRED',
+    });
   });
 
-  app.post('/api/challenge/start', requireAuth, async (req: AuthedRequest, res) => {
-    const user = req.user!;
-    if (user.isPropAccount) {
-      res.status(403).json({
-        error: 'Purchased competition account size is locked to your paid tier.',
-      });
-      return;
-    }
-    const { accountSize } = req.body as { accountSize?: number };
-    const ledger = startPropFirmChallenge(user.uid, Number(accountSize));
-    try {
-      await flushLedgerWrites();
-      res.json({
-        demoBalanceUsd: ledger.demoBalanceUsd,
-        propFirm: getPropFirmStatus(ledger, ledger.demoBalanceUsd),
-      });
-    } catch (err) {
-      console.error('Failed to persist challenge start:', err);
-      res.status(503).json({ error: 'Unable to save challenge to database.' });
-    }
+  app.post('/api/challenge/start', requireAuth, (_req: AuthedRequest, res) => {
+    res.status(403).json({
+      error: 'Free challenge creation is disabled. Accounts must be purchased and provisioned.',
+      code: 'PROP_ACCOUNT_REQUIRED',
+    });
   });
 
   function authenticatePropFirmSecret(
@@ -1684,8 +1698,16 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/competition/leaderboard', requireAuth, async (req, res) => {
+  app.get('/api/competition/leaderboard', requireAuth, async (req: AuthedRequest, res) => {
     try {
+      const user = req.user!;
+      if (!user.isPropAccount && user.email.toLowerCase() !== ADMIN_EMAIL) {
+        res.status(403).json({
+          error: 'A purchased Prop Firm account is required.',
+          code: 'PROP_ACCOUNT_REQUIRED',
+        });
+        return;
+      }
       const partnerId = typeof req.query.partnerId === 'string' ? req.query.partnerId : null;
       const quotes = await getLiveMarketQuotes();
       const qMap = Object.fromEntries(
